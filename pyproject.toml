@@ -33,6 +33,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+monitoring-postgres = [
+    "psycopg[binary]>=3,<4",
+]
 sftp = [
     "paramiko>=3,<4",
 ]

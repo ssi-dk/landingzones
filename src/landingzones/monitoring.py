@@ -8,6 +8,7 @@ import csv
 import json
 import math
 import os
+from socket import gethostname
 
 from sqlalchemy import (
     Boolean,
@@ -23,7 +24,9 @@ from sqlalchemy import (
     or_,
     delete,
     select,
+    text,
 )
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import make_url
 
@@ -108,7 +111,7 @@ spool_checkpoints = Table(
 
 
 class UnsupportedDatabaseBackend(ValueError):
-    """Raised when a schema-v1 command is configured with a non-SQLite URL."""
+    """Raised for an unsupported monitoring database URL."""
 
 
 class UnsupportedEventSpool(ValueError):
@@ -131,9 +134,14 @@ class IngestionResult:
 
 def _create_engine(database_url):
     url = make_url(database_url)
+    if url.drivername == "postgresql+psycopg":
+        try:
+            return create_engine(url, pool_pre_ping=True, connect_args={"connect_timeout": 10}, hide_parameters=True)
+        except ImportError as exc:
+            raise UnsupportedDatabaseBackend("PostgreSQL requires the monitoring-postgres extra") from exc
     if url.get_backend_name() != "sqlite":
         raise UnsupportedDatabaseBackend(
-            "schema-version-1 monitoring supports only synchronous SQLite URLs"
+            "Monitoring requires a synchronous SQLite or postgresql+psycopg URL"
         )
     database_path = url.database
     if database_path and database_path != ":memory:" and not database_path.startswith("file:"):
@@ -144,9 +152,14 @@ def _create_engine(database_url):
 
 
 def create_monitoring_schema(database_url):
-    """Create the schema-version-1 SQLite monitoring tables."""
+    """Create the schema-version-1 monitoring tables."""
     engine = _create_engine(database_url)
-    metadata.create_all(engine)
+    if engine.dialect.name == "postgresql":
+        with engine.begin() as connection:
+            connection.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('landingzones-schema-v1', 0))"))
+            metadata.create_all(connection)
+    else:
+        metadata.create_all(engine)
     return engine
 
 
@@ -200,12 +213,16 @@ def _spool_line_number_at_offset(spool_path, offset):
 def ingest_event_spool(database_url, spool_path, spool_id=None):
     """Ingest complete spool rows and atomically advance the source checkpoint."""
     absolute_path = os.path.abspath(os.fspath(spool_path))
-    source_id = str(spool_id or absolute_path)
     engine = create_monitoring_schema(database_url)
+    shared = engine.dialect.name == "postgresql"
+    source_id = str(spool_id or (gethostname() + ':' + absolute_path if shared else absolute_path))
+    insert = postgres_insert if shared else sqlite_insert
     batch_id = new_identifier()
     ingested_at = utc_now_text()
 
     with engine.begin() as connection:
+        if shared:
+            connection.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:spool, 1))"), {"spool": source_id})
         checkpoint = connection.execute(
             select(
                 spool_checkpoints.c.byte_offset,
@@ -279,7 +296,7 @@ def ingest_event_spool(database_url, spool_path, spool_id=None):
                     "ingestion_batch": batch_id,
                 }
             )
-            statement = sqlite_insert(transfer_events).values(**event_values)
+            statement = insert(transfer_events).values(**event_values)
             statement = statement.on_conflict_do_nothing(
                 index_elements=[transfer_events.c.event_id]
             )
@@ -300,7 +317,7 @@ def ingest_event_spool(database_url, spool_path, spool_id=None):
             "updated_at_utc": ingested_at,
             "ingestion_batch": batch_id,
         }
-        checkpoint_statement = sqlite_insert(spool_checkpoints).values(
+        checkpoint_statement = insert(spool_checkpoints).values(
             **checkpoint_values
         )
         checkpoint_statement = checkpoint_statement.on_conflict_do_update(
@@ -424,7 +441,7 @@ def _attempt_activity(events, now):
         if key not in attempts:
             attempts[key] = dict(
                 run_id=event["run_id"], runtime_id=route[0], transfer_identifier=route[1],
-                system=event["system"], execution_user=event["execution_user"],
+                system=event["system"], execution_user=event["execution_user"], flow_group=event["flow_group"],
                 request_id=route[2], attempt_id=event["attempt_id"], phase=event["phase"],
                 started_at_utc=stamp if event["status"] == "started" else None,
                 ended_at_utc=None, last_heartbeat_at_utc=None,
@@ -529,6 +546,7 @@ def _definition_values(definition, synced_at):
 def sync_transfer_definitions(database_url, definitions, scope_runtime_ids=None):
     """Synchronize current definitions, optionally within selected runtimes."""
     engine = create_monitoring_schema(database_url)
+    insert = postgres_insert if engine.dialect.name == "postgresql" else sqlite_insert
     synced_at = utc_now_text()
     values = [_definition_values(definition, synced_at) for definition in definitions]
     definition_runtime_ids = set(value["runtime_id"] for value in values)
@@ -572,7 +590,7 @@ def sync_transfer_definitions(database_url, definitions, scope_runtime_ids=None)
                     )
                 )
         for definition_values in values:
-            statement = sqlite_insert(transfer_definitions).values(
+            statement = insert(transfer_definitions).values(
                 **definition_values
             )
             statement = statement.on_conflict_do_update(
@@ -715,10 +733,14 @@ def _event_summary(events, definitions_by_key, definitions, now, native_runtime_
         "last_event_phase": events[-1]["phase"],
         "enabled": definition["enabled"] if definition is not None else None,
         "flow_group": latest["flow_group"],
+        "source_path": latest["source_path"] or (definition and definition["source_path"]),
+        "destination_path": latest["destination_path"] or (definition and definition["destination_path"]),
         "tags": list(normalize_tags(tags_value)),
         "frequency": definition["frequency"] if definition is not None else None,
         "state": state,
         "last_event_time_utc": events[-1]["event_time_utc"],
+        "completed_at_utc": latest["event_time_utc"] if state in ("completed", "route completed") else None,
+        "issue_id": latest_failure["event_id"] if latest_failure is not None else None,
         "run_age_seconds": age_seconds,
         "age_seconds": age_seconds,
         "attempt_count": len(attempts) if attempts else None,
@@ -752,10 +774,14 @@ def _never_observed_summary(definition):
         "last_event_phase": None,
         "enabled": definition["enabled"],
         "flow_group": definition["flow_group"],
+        "source_path": definition["source_path"],
+        "destination_path": definition["destination_path"],
         "tags": list(normalize_tags(definition["tags"])),
         "frequency": definition["frequency"],
         "state": "configured but never observed",
         "last_event_time_utc": None,
+        "completed_at_utc": None,
+        "issue_id": None,
         "run_age_seconds": None,
         "age_seconds": None,
         "attempt_count": None,
@@ -790,6 +816,12 @@ def _summary_matches(
     if tags and not set(normalize_tags(tags)).intersection(summary["tags"]):
         return False
     return True
+
+
+def query_route_definitions(database_url):
+    engine = create_monitoring_schema(database_url)
+    with engine.connect() as connection:
+        return [dict(row) for row in connection.execute(select(transfer_definitions)).mappings()]
 
 
 def query_run_summaries(

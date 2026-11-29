@@ -50,9 +50,12 @@ class FilesystemSFTP:
     def mkdir(self, path, mode=0o700):
         Path(path).mkdir(mode=mode)
 
-    def put(self, source, target, confirm=True):
+    def put(self, source, target, confirm=True, callback=None):
         self.uploads.append(target)
         shutil.copyfile(source, target)
+        if callback:
+            size = Path(source).stat().st_size
+            callback(size, size)
 
     def rename(self, source, target):
         if Path(target).exists():

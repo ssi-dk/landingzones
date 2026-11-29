@@ -279,7 +279,7 @@ def install_application(python_bin, site_packages, wheelhouse, source_root=None)
     command = [str(python_bin), "-m", "pip", "install", "--target", str(site_packages)]
     if wheelhouse:
         command.extend(["--no-index", "--find-links", wheelhouse])
-    command.append(str(source_root or APP_ROOT) + "[sftp]")
+    command.append(str(source_root or APP_ROOT) + "[sftp,monitoring-postgres]")
     run(command)
 
 

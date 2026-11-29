@@ -623,6 +623,8 @@ def handle_monitor_serve(args, extra_args):
     if config.monitoring_scheduler_state_dir is not None:
         ingestion['scheduler_state_dir'] = config.monitoring_scheduler_state_dir
         ingestion['scheduler_runtime_ids'] = effective_runtime_ids(args) or config.runtime_ids
+    if config.monitoring_admin_token_file is not None:
+        ingestion['admin_token_file'] = config.monitoring_admin_token_file
     monitoring_service.serve_monitoring(
         database_url,
         host=host,

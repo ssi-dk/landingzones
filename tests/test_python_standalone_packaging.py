@@ -110,10 +110,10 @@ def test_sftp_backend_is_optional_for_normal_package_installation():
 
 
 @pytest.mark.parametrize("offline", [False, True])
-def test_standalone_install_includes_sftp_extra_without_changing_offline_mode(
+def test_standalone_install_includes_runtime_extras_without_changing_offline_mode(
     tmp_path, monkeypatch, offline
 ):
-    """The actual pip invocation requests SFTP in both online and wheelhouse builds."""
+    """The actual pip invocation requests transport and monitoring extras in both modes."""
     script = Path(APP_ROOT) / "scripts" / "build_python_standalone_bundle.py"
     spec = importlib.util.spec_from_file_location("standalone_builder", script)
     builder = importlib.util.module_from_spec(spec)
@@ -131,7 +131,7 @@ def test_standalone_install_includes_sftp_extra_without_changing_offline_mode(
     expected = [str(python_bin), "-m", "pip", "install", "--target", str(site_packages)]
     if offline:
         expected.extend(["--no-index", "--find-links", wheelhouse])
-    expected.append(str(application) + "[sftp]")
+    expected.append(str(application) + "[sftp,monitoring-postgres]")
     assert commands == [expected]
     assert site_packages.is_dir()
 

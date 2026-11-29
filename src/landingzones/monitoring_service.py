@@ -12,7 +12,11 @@ from datetime import datetime, timezone
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
 
 from landingzones.scheduler_status import read_scheduler_status
-from landingzones.monitoring import AWAITING_DOWNSTREAM, _message_fields, ingest_event_spool, query_run_detail, query_run_summaries
+from landingzones.monitoring import AWAITING_DOWNSTREAM, _message_fields, ingest_event_spool, query_route_definitions, query_run_detail, query_run_summaries
+from landingzones.operator_dashboard import (
+    NOTIFICATION_SCRIPT, admin_controls, admin_token, apply_action, auth_matches, matching_notifications, route_diagram,
+)
+from landingzones.operator_state import OperatorState
 
 
 FILTER_ARGUMENTS = {
@@ -46,7 +50,7 @@ def _show_without_directory(query_string):
     )
 
 
-def _toggle_url(query_string, show_without_directory):
+def _toggle_url(query_string, show_without_directory, admin=False):
     """Return a report URL that preserves filters while changing visibility."""
     parameters = [
         (name, value)
@@ -56,7 +60,8 @@ def _toggle_url(query_string, show_without_directory):
     if show_without_directory:
         parameters.append(("show_without_directory", "1"))
     encoded = urlencode(parameters)
-    return "/?{0}".format(encoded) if encoded else "/"
+    path = '/admin' if admin else '/'
+    return f"{path}?{encoded}" if encoded else path
 
 
 def _queried_at_utc():
@@ -99,6 +104,26 @@ header { background:#163b39; color:#f3faf5; }
 .topbar { min-height:50px; display:flex; align-items:center; justify-content:space-between; gap:1rem; }
 .brand { color:inherit; font-weight:740; text-decoration:none; letter-spacing:.015em; }
 .topbar nav { display:flex; gap:1.1rem; } .topbar nav a { color:#e9f5ee; font-size:.87rem; }
+.route-system { margin-top:.7rem; border:1px solid var(--line); border-radius:8px; background:var(--panel); overflow:hidden; }
+.route-system summary { padding:.55rem .8rem; cursor:pointer; font-weight:650; }
+.route-system summary small { display:inline; margin-left:.6rem; }
+.route-system svg { display:block; width:100%; max-height:56vh; }
+.route-link path { fill:none; stroke:#acbfbb; stroke-width:1.35; }
+.route-link circle { fill:#9aafaa; }
+.route-link.transferring path { stroke:#008773; stroke-width:2.8; stroke-dasharray:5 3; animation:move-route 1.2s linear infinite; }
+.route-link.transferring circle { fill:#008773; }
+.route-link.scanning path,.route-link.queued path { stroke:#b07a21; stroke-dasharray:2 3; }
+.route-link.disabled { opacity:.42; }
+.route-link:hover path,.route-link:focus path { stroke-width:3.5; }
+.folder-node rect { fill:#f2f8f4; stroke:#b5c9c1; }
+.folder-node.scanning rect { fill:#fff1d7; stroke:#a97723; }
+.folder-node text { fill:#233d38; font-size:10px; }
+.folder-node[role=button],.route-link[role=button] { cursor:pointer; }
+.folder-node:focus rect { stroke:#086956; stroke-width:2; }
+#operator label { display:grid; gap:.25rem; } #operator output { color:var(--teal); }
+#operator [hidden] { display:none; }
+@keyframes move-route { to { stroke-dashoffset:-16; } }
+@media (prefers-reduced-motion: reduce) { .route-link.transferring path { animation:none; } }
 main { padding-bottom:3rem; }
 .page-heading { display:flex; align-items:end; justify-content:space-between; gap:1rem; margin:2rem 0 1.4rem; }
 h1,h2,h3,p { margin:0; } h1 { font-size:clamp(1.7rem,3vw,2.65rem); letter-spacing:-.045em; line-height:1.1; overflow-wrap:anywhere; }
@@ -136,7 +161,7 @@ td { overflow-wrap:anywhere; } td progress { min-width:5rem; }
 """
 
 
-def _page(title, content, queried_at_utc=None, discovery=False):
+def _page(title, content, queried_at_utc=None, discovery=False, admin=False, admin_available=False):
     stamp = escape(queried_at_utc or _queried_at_utc())
     overview = title == "Landing Zones Transfer Runs"
     nav = ('<nav aria-label="Run views"><a href="#current">Current runs</a>'
@@ -144,14 +169,19 @@ def _page(title, content, queried_at_utc=None, discovery=False):
            if overview else '<nav><a href="/">All runs</a></nav>')
     if overview and discovery:
         nav = nav.replace('<a href="#history">', '<a href="#discovery">Route discovery</a><a href="#history">')
-    heading = 'Transfer runs' if overview else escape(title)
+    if overview and admin_available:
+        view = '<a href="/">Read-only view</a>' if admin else '<a href="/admin">Admin view</a>'
+        nav = nav.replace('</nav>', view + '</nav>')
+    heading = ('Transfer administration' if admin else 'Transfer runs') if overview else escape(title)
+    refresh_meta = '' if admin else f'<meta http-equiv="refresh" content="{AUTO_REFRESH_SECONDS}">'
+    refresh_text = '<a href="">Refresh</a>' if admin else f'Auto-refreshes every {AUTO_REFRESH_SECONDS} seconds. <a href="">Refresh now</a>'
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="{AUTO_REFRESH_SECONDS}">
+{refresh_meta}
 <title>{escape(title)}</title><style>{REPORT_CSS}</style></head><body>
 <header><div class="topbar"><a class="brand" href="/">Landing Zones</a>{nav}</div></header>
 <main><div class="page-heading"><h1>{heading}</h1><p class="stamp">Last queried: {stamp}<br>
-Auto-refreshes every {AUTO_REFRESH_SECONDS} seconds. <a href="">Refresh now</a></p></div>{content}</main></body></html>"""
+{refresh_text}</p></div>{content}</main></body></html>"""
 
 
 def _progress_text(run):
@@ -277,14 +307,15 @@ def _run_card(name, item, now):
             f'<small>{escape(item["system"])}</small></div></article>')
 
 
-def _search_form(query_string):
+def _search_form(query_string, admin=False):
     pairs = parse_qsl(query_string, keep_blank_values=False)
     current = dict(pairs).get('q', '')
     keep = ''.join(f'<input type="hidden" name="{escape(k)}" value="{escape(v)}">'
                    for k, v in pairs if k != 'q')
-    clear_url = '/?' + urlencode([(k, v) for k, v in pairs if k != 'q'])
+    path = '/admin' if admin else '/'
+    clear_url = path + '?' + urlencode([(k, v) for k, v in pairs if k != 'q'])
     clear = f'<a href="{escape(clear_url)}">Clear search</a>' if current else ''
-    return (f'<form class="toolbar" action="/" method="get">{keep}<label for="run-search">Find a run</label>'
+    return (f'<form class="toolbar" action="{path}" method="get">{keep}<label for="run-search">Find a run</label>'
             f'<input id="run-search" name="q" type="search" placeholder="Package, route or host" '
             f'value="{escape(current)}"><button>Search</button>{clear}</form>')
 
@@ -300,8 +331,10 @@ def _scheduler_section(status):
         heading = 'Scheduler held'
     elif status['observation'] == 'stale':
         heading = 'Stale scheduler observation'
-    elif not status['enabled']:
+    elif not status['enabled'] and status['running_routes']:
         heading = 'Scheduler held · draining active routes'
+    elif not status['enabled']:
+        heading = 'Scheduler held'
     else:
         heading = 'Scheduler enabled'
     overview = (f'<p><strong>{heading}</strong> · {escape(status["runtime_id"])} · '
@@ -327,8 +360,17 @@ def _render_runs(
     show_without_directory=False,
     queried_at_utc=None,
     scheduler=None,
+    definitions=(),
+    operator=None,
+    admin=False,
+    admin_available=False,
+    routes=(),
+    local_runtime_ids=(),
 ):
+    operator = operator or {'runtime': '', 'routes': {}, 'requests': {}, 'acknowledged': {}, 'watches': {}}
     now = datetime.fromisoformat((queried_at_utc or _queried_at_utc()).replace("Z", "+00:00"))
+    diagram = route_diagram(definitions, runs, scheduler, operator, local_runtime_ids)
+    notifications = matching_notifications(runs, operator['watches'])
     search = parse_qs(query_string).get('q', [''])[-1].strip().casefold()
     if search:
         runs = [run for run in runs if any(search in (str(value or '').casefold()) for value in
@@ -342,6 +384,7 @@ def _render_runs(
     active = []
     stale = []
     failed = []
+    issues = {}
     rows = []
     for run in visible_runs:
         run_id = run["run_id"]
@@ -351,6 +394,8 @@ def _render_runs(
                 escape(run_id),
                 directory_value,
             )
+            if admin:
+                directory_value += f' <button type="button" data-watch="run:{escape(run_id)}">Watch</button>'
         failure = ""
         if run["latest_failure_phase"]:
             failure = run["latest_failure_phase"]
@@ -371,9 +416,19 @@ def _render_runs(
         activity = run["activity"]
         for item in activity:
             if item["ended_at_utc"] is None:
-                group = stale if item["observation"] == "stale" else active
-                group.append((run["run_name"] or run["directory"] or run_id, item))
-        if "failed" in run["state"]:
+                run_name = run["run_name"] or run["directory"] or run_id
+                if item["observation"] == "stale":
+                    issue = item['attempt_id']
+                    issues[issue] = f"{run_name} · stale {item['phase']}"
+                    if issue not in operator['acknowledged']:
+                        stale.append((run_name, item))
+                else:
+                    active.append((run_name, item))
+        if "failed" in run["state"] and run.get('issue_id'):
+            issues[run['issue_id']] = f"{run['run_name'] or run['directory']} · {run['transfer_identifier']}"
+        if "failed" in run["state"] and run.get('issue_id') not in operator['acknowledged']:
+            if admin and run.get('issue_id'):
+                directory_value += f' <button type="button" data-issue="{escape(run["issue_id"])}">Acknowledge</button>'
             failed.append((directory_value, escape(run["transfer_identifier"]),
                            escape(_progress_text(run)), escape(failure)))
         current = next((a for a in reversed(activity) if a["runtime_id"] == run["runtime_id"]
@@ -383,7 +438,7 @@ def _render_runs(
             "<tr>"
             "<td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td>"
             "<td>{4}</td><td>{5}</td><td>{6}</td><td>{7}</td>"
-            "<td>{8}</td><td>{9}</td><td>{10}</td><td>{11}</td>"
+            "<td>{8}</td><td>{9}</td><td>{10}</td><td>{11}</td><td>{12}</td><td>{13}</td><td>{14}</td>"
             "</tr>".format(
                 directory_value,
                 escape(run["runtime_id"]),
@@ -396,6 +451,7 @@ def _render_runs(
                     escape(_progress_text(run)),
                 ),
                 escape(run["last_event_time_utc"] or ""),
+                escape(run.get("completed_at_utc") or "—"),
                 escape(_format_age(run["run_age_seconds"])),
                 (
                     str(run["attempt_count"])
@@ -404,19 +460,22 @@ def _render_runs(
                 ),
                 escape(failure),
                 _payload_cell(payload) if payload else "—",
+                ' '.join(f'<button type="button" data-watch="tag:{escape(tag)}">{escape(tag)}</button>'
+                         for tag in run['tags']) if admin else escape(', '.join(run['tags'])),
+                escape(run.get('destination_path') or '—'),
             )
         )
     if not rows:
-        rows.append('<tr><td colspan="12" class="muted">No matching runs.</td></tr>')
+        rows.append('<tr><td colspan="15" class="muted">No matching runs.</td></tr>')
     table = (
         "<table><thead><tr><th>Directory</th><th>Runtime ID</th><th>System</th>"
         "<th>Execution user</th><th>Route</th><th>Enabled</th><th>Progress / step</th>"
-        "<th>Last event</th><th>Run age</th><th>Attempts</th><th>Latest failure</th><th>Last payload</th>"
+        "<th>Last event</th><th>Completed at (UTC)</th><th>Run age</th><th>Attempts</th><th>Latest failure</th><th>Last payload</th><th>Tags</th><th>Destination</th>"
         "</tr></thead><tbody>{0}</tbody></table>"
     ).format("".join(rows))
     if show_without_directory:
         toggle = '<a href="{0}">Hide transfers without directories</a>'.format(
-            escape(_toggle_url(query_string, False))
+            escape(_toggle_url(query_string, False, admin))
         )
         visibility = "Showing transfers with and without directories. {0}.".format(
             toggle
@@ -430,7 +489,7 @@ def _render_runs(
                 len(hidden_errors), "s" if len(hidden_errors) != 1 else ""
             )
         toggle = '<a href="{0}">Show them</a>'.format(
-            escape(_toggle_url(query_string, True))
+            escape(_toggle_url(query_string, True, admin))
         )
         visibility = "{0}. {1}.".format(hidden_description, toggle)
     else:
@@ -452,15 +511,25 @@ def _render_runs(
             for name, route, state, diagnostic in failed[:8]) + '</ul>'
         if len(failed) > 8:
             attention += '<a href="#history">See remaining failed runs in history</a>'
+    notices = ''
+    if operator['watches']:
+        items = ''.join(f'<li data-completion="{escape(run_id)}:{escape(stamp)}"><a href="/runs/{escape(run_id)}">'
+                        f'{escape(label)}</a> completed <time>{escape(stamp)}</time></li>'
+                        for stamp, run_id, label in notifications[:15])
+        notices = ('<section><h2>Completion notifications</h2>'
+                   '<button type="button" id="desktop-notifications" hidden>Enable desktop notifications</button>'
+                   + ('<ul class="alerts">' + items + '</ul>' if items else '<p class="empty">No watched completions.</p>')
+                   + '</section>' + NOTIFICATION_SCRIPT)
+    administration = admin_controls(routes, runs, issues, operator) if admin else ''
     return _page(
-        "Landing Zones Transfer Runs", _search_form(query_string) + metrics +
+        "Landing Zones Transfer Runs", diagram + administration + _search_form(query_string, admin) + metrics + notices +
         '<section id="current"><h2>Current runs</h2><div class="run-list">' +
         (current or '<p class="empty">No current attempts reported.</p>') + '</div></section>' +
         '<section id="attention"><h2>Needs attention</h2><div class="run-list">' +
         (attention or '<p class="empty">No failed runs or stale attempts in this view.</p>') + '</div></section>' +
         _scheduler_section(scheduler) + '<section id="history"><h2>Run history</h2>' + controls +
         '<div class="table-scroll">' + table + '</div></section>', queried_at_utc=queried_at_utc,
-        discovery=scheduler is not None)
+        discovery=scheduler is not None, admin=admin, admin_available=admin_available)
 
 
 
@@ -505,10 +574,46 @@ def _render_detail(detail, queried_at_utc=None):
 class MonitoringApplication:
     """Request boundary that queries current database state for every call."""
 
-    def __init__(self, database_url, scheduler_state_dir=None, scheduler_runtime_ids=()):
+    def __init__(self, database_url, scheduler_state_dir=None, scheduler_runtime_ids=(), admin_token_file=None):
         self.database_url = database_url
         self.scheduler_state_dir = scheduler_state_dir
         self.scheduler_runtime_ids = scheduler_runtime_ids
+        self.operator = OperatorState(scheduler_state_dir) if scheduler_state_dir is not None else None
+        if admin_token_file and (not self.operator or len(scheduler_runtime_ids) != 1):
+            raise ValueError('Admin mode requires exactly one local configured runtime')
+        self.admin_token_file = admin_token_file
+
+    @property
+    def token(self):
+        try:
+            return admin_token(self.admin_token_file)
+        except (ValueError, OSError):
+            return None
+
+    def _local_routes(self, definitions):
+        return {
+            route['flow_group'] or route['transfer_identifier'] for route in definitions
+            if route['enabled'] and route['runtime_id'] in self.scheduler_runtime_ids
+        }
+
+    def operate(self, authorization, raw):
+        token = self.token
+        if not token:
+            return _json_response({'error': 'Administration is disabled'}, status=404)
+        if not auth_matches(token, authorization):
+            return _json_response({'error': 'Valid administration token required'}, status=401)
+        definitions = query_route_definitions(self.database_url)
+        runs = query_run_summaries(self.database_url, native_runtime_ids=self.scheduler_runtime_ids)
+        issues = {run['issue_id'] for run in runs if run['issue_id'] and 'failed' in run['state']}
+        issues.update(attempt['attempt_id'] for run in runs for attempt in run['activity']
+                      if attempt['observation'] == 'stale' and attempt['ended_at_utc'] is None)
+        try:
+            result = apply_action(self.operator, self._local_routes(definitions), issues, json.loads(raw))
+        except (ValueError, FileNotFoundError) as exc:
+            return _json_response({'error': str(exc)}, status=400)
+        except OSError:
+            return _json_response({'error': 'Could not write operator state'}, status=503)
+        return _json_response(result)
 
     def _scheduler(self, query_string, queried_at_utc):
         now = datetime.fromisoformat(queried_at_utc.replace('Z', '+00:00'))
@@ -569,12 +674,18 @@ class MonitoringApplication:
                 {"Content-Type": "text/html; charset=utf-8"},
                 _render_detail(detail, queried_at_utc=queried_at_utc),
             )
-        if path == "/":
+        if path == "/" or (path == "/admin" and self.token):
+            admin = path == '/admin'
             runs = query_run_summaries(
                 self.database_url,
                 native_runtime_ids=self.scheduler_runtime_ids,
                 **_query_filters(query_string)
             )
+            all_definitions = query_route_definitions(self.database_url)
+            filters = _query_filters(query_string)
+            definitions = [route for route in all_definitions
+                           if (not filters.get('systems') or route['system'] in filters['systems'])
+                           and (not filters.get('runtime_ids') or route['runtime_id'] in filters['runtime_ids'])]
             return (
                 200,
                 {"Content-Type": "text/html; charset=utf-8"},
@@ -584,6 +695,12 @@ class MonitoringApplication:
                     show_without_directory=_show_without_directory(query_string),
                     scheduler=self._scheduler(query_string, queried_at_utc),
                     queried_at_utc=queried_at_utc,
+                    definitions=definitions,
+                    operator=self.operator.read() if self.operator else None,
+                    admin=admin,
+                    admin_available=bool(self.token),
+                    routes=self._local_routes(all_definitions),
+                    local_runtime_ids=self.scheduler_runtime_ids,
                 ),
             )
         return _json_response({"error": "Not found"}, status=404)
@@ -619,23 +736,41 @@ class SpoolIngestion:
 
 
 def serve_monitoring(database_url, host="127.0.0.1", port=8080,
-                     spools=(), ingest_interval=60, scheduler_state_dir=None, scheduler_runtime_ids=()):
+                     spools=(), ingest_interval=60, scheduler_state_dir=None, scheduler_runtime_ids=(),
+                     admin_token_file=None):
     """Serve live monitoring pages until interrupted."""
     ingestor = SpoolIngestion(database_url, spools, ingest_interval)
     ingestor.poll(startup=True)
-    application = MonitoringApplication(database_url, scheduler_state_dir, scheduler_runtime_ids)
+    application = MonitoringApplication(database_url, scheduler_state_dir, scheduler_runtime_ids, admin_token_file)
 
     class RequestHandler(BaseHTTPRequestHandler):
         def do_GET(self):
             request = urlsplit(self.path)
-            status, headers, body = application.respond(
+            self.respond(application.respond(
                 request.path,
                 request.query,
-            )
+            ))
+
+        def do_POST(self):
+            if urlsplit(self.path).path != '/api/admin':
+                self.respond(_json_response({'error': 'Not found'}, status=404))
+                return
+            length = self.headers.get('Content-Length', '')
+            if (self.headers.get_content_type() != 'application/json' or
+                    not length.isascii() or not length.isdecimal() or len(length) > 5 or int(length) > 4096):
+                self.respond(_json_response({'error': 'Expected a small JSON request body'}, status=400))
+                return
+            self.respond(application.operate(self.headers.get('Authorization', ''), self.rfile.read(int(length))))
+
+        def respond(self, response):
+            status, headers, body = response
             body_bytes = body.encode("utf-8")
             self.send_response(status)
             for name, value in headers.items():
                 self.send_header(name, value)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
             self.send_header("Content-Length", str(len(body_bytes)))
             self.end_headers()
             self.wfile.write(body_bytes)

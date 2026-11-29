@@ -194,5 +194,7 @@ def _load_execution_monitoring_definitions(config_file, transfers_file, runtime_
                     pass
                 else:
                     row[field] = resolve_local_endpoint(value, settings.get('local_path_base'))
+            if row.get('archive_handoff_label', '').upper() == 'TRUE':
+                row['is_end_point'] = 'TRUE'
             definitions.append(TransferDefinition.from_row(row))
     return definitions

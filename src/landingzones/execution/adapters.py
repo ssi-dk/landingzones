@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 from .progress import rsync_progress
 from .model import local_root
-from .package import LABEL, is_metadata, size_inventory
+from .package import ARCHIVED_LABEL, LABEL, PACKAGE_FILES, is_metadata, size_inventory
 
 
 def digest(handle):
@@ -41,7 +41,7 @@ def manifest(root, verification='checksum'):
         if stat.S_ISLNK(mode) or not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
             raise ValueError('Symlinks and special payload files are unsupported')
         if is_metadata(relative):
-            if relative in ('.ready', LABEL) and not stat.S_ISREG(mode):
+            if relative in PACKAGE_FILES and not stat.S_ISREG(mode):
                 raise ValueError('Package marker must be a regular file')
             continue
         if any(c in relative for c in '\0\n\r'):
@@ -86,7 +86,7 @@ def cleanup(root, accepted, verification='checksum'):
             if not stat.S_ISREG(attributes.st_mode) or attributes.st_size != accepted[relative]['size']:
                 raise ValueError('Source changed during cleanup')
         path.unlink()
-    for metadata in (LABEL, '.landing_zones'):
+    for metadata in (LABEL, ARCHIVED_LABEL, '.landing_zones'):
         path = root / metadata
         if path.is_dir():
             shutil.rmtree(path)
@@ -148,6 +148,21 @@ class LocalAdapter:
         from .storage import atomic_json
         atomic_json(self.root / relative / LABEL, label)
 
+    def archive_label(self, relative):
+        stage = Path(local_root(os.path.normpath(str(self.root / relative))))
+        active, archived = stage / LABEL, stage / ARCHIVED_LABEL
+        if active.exists():
+            if archived.exists() or archived.is_symlink():
+                raise FileExistsError('Private stage already has an archived label')
+            active.rename(archived)
+        if not archived.is_file() or archived.is_symlink():
+            raise ValueError('Archived package label is missing or invalid')
+        fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
     def exists(self, relative):
         path = Path(local_root(os.path.normpath(str(self.root / relative))))
         return path.exists()
@@ -155,11 +170,11 @@ class LocalAdapter:
     def inspect(self, relative):
         return manifest(local_root(os.path.normpath(str(self.root / relative))), self.step.verification)
 
-    def prepare_publication(self, relative, accepted):
+    def prepare_publication(self, relative, accepted, label_name=LABEL):
         if self.publication_gid is None:
             return
         stage = Path(local_root(os.path.normpath(str(self.root / relative))))
-        entries = {**accepted, LABEL: {'kind': 'file'}, '': {'kind': 'directory'}}
+        entries = {**accepted, label_name: {'kind': 'file'}, '': {'kind': 'directory'}}
         for name, item in entries.items():
             path = stage / name
             flags = os.O_RDONLY | os.O_NOFOLLOW
@@ -211,7 +226,7 @@ class LocalAdapter:
     def copy(self, source, relative, accepted):
         with self.staging_directory(relative) as path:
             if self.step.adapter == 'rsync':
-                subprocess.run(['rsync', '-r', '--delete', '--exclude=/.ready', '--exclude=/' + LABEL, '--exclude=/.landing_zones/', '--',
+                subprocess.run(['rsync', '-r', '--delete', *('--exclude=/' + item for item in PACKAGE_FILES), '--exclude=/.landing_zones/', '--',
                                 str(source) + '/', str(path) + '/'], check=True, timeout=3600,
                                pass_fds=self.execution_lock.pass_fds if getattr(self, 'execution_lock', None) else ())
             else:
@@ -221,11 +236,17 @@ class LocalAdapter:
                     local_root(str(destination))
                     if item['kind'] == 'directory':
                         destination.mkdir(parents=True, exist_ok=True)
-                    else:
-                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        continue
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    progress = getattr(self, 'progress', None)
+                    if progress is None:
                         shutil.copyfile(Path(source) / key, destination)
-                        if getattr(self, 'progress', None):
-                            self.progress.advance(item['size'])
+                    else:
+                        with (Path(source) / key).open('rb') as source_file, destination.open('wb') as target:
+                            for chunk in iter(lambda: source_file.read(4 * 1024 * 1024), b''):
+                                progress.check()
+                                target.write(chunk)
+                                progress.advance(len(chunk))
 
     def _rename(self, source, destination):
         try:
@@ -354,7 +375,7 @@ class SFTPAdapter:
                 if not (stat.S_ISREG(entry.st_mode) or stat.S_ISDIR(entry.st_mode)):
                     raise ValueError('Remote special file refused')
                 if is_metadata(key):
-                    if key in ('.ready', LABEL) and not stat.S_ISREG(entry.st_mode):
+                    if key in PACKAGE_FILES and not stat.S_ISREG(entry.st_mode):
                         raise ValueError('Package marker must be a regular file')
                     continue
                 child = path + '/' + entry.filename
@@ -383,6 +404,14 @@ class SFTPAdapter:
         with self.sftp.open(self.path(relative) + '/' + LABEL, 'w') as handle:
             handle.write(json.dumps(label, sort_keys=True))
 
+    def archive_label(self, relative):
+        active = relative + '/' + LABEL
+        archived = relative + '/' + ARCHIVED_LABEL
+        if self.exists(active):
+            self.sftp.rename(self.path(active), self.path(archived))
+        if not stat.S_ISREG(self.check_path(self.path(archived)).st_mode):
+            raise ValueError('Archived package label is missing or invalid')
+
     def mkdir(self, relative):
         path = self.path(relative)
         try:
@@ -409,7 +438,15 @@ class SFTPAdapter:
                 if self.exists(target):
                     if not stat.S_ISREG(self.check_path(self.path(target)).st_mode):
                         raise ValueError('Unexpected staging file type')
-                self.sftp.put(str(Path(source) / key), self.path(target), confirm=True)
+                progress = getattr(self, 'progress', None)
+                if progress is None:
+                    self.sftp.put(str(Path(source) / key), self.path(target), confirm=True)
+                else:
+                    base = progress.latest
+                    def sample(done, total):
+                        progress.check()
+                        progress.observe(base + done)
+                    self.sftp.put(str(Path(source) / key), self.path(target), callback=sample, confirm=True)
 
     def receiving_gid(self):
         """Resolve the receiver directory group in the SFTP server's namespace."""
@@ -437,11 +474,11 @@ class SFTPAdapter:
         with self.sftp.open(path, 'rb') as handle:
             self.sync_handle(self.sftp, handle)
 
-    def prepare_publication(self, stage, accepted):
+    def prepare_publication(self, stage, accepted, label_name=LABEL):
         """Apply group access and flush a private package before exposing it."""
         gid = self.receiving_gid() if self.step.publication_group else None
         root = self.path(stage)
-        entries = {**accepted, LABEL: {'kind': 'file'}, '': {'kind': 'directory'}}
+        entries = {**accepted, label_name: {'kind': 'file'}, '': {'kind': 'directory'}}
         for key in sorted(entries, key=lambda key: (key.count('/') + 1 if key else 0, key), reverse=True):
             path = root + '/' + key if key else root
             attrs = self.check_path(path)
@@ -536,13 +573,13 @@ class RemoteRsyncAdapter(SFTPAdapter):
         if status != 'passed':
             raise OSError('Receiver publication failed: ' + reply.get('error', 'unexpected status'))
 
-    def prepare_verified_publication(self, stage, accepted, label):
+    def prepare_verified_publication(self, stage, accepted, label, label_name=LABEL):
         token = stage.rsplit('/', 1)[-1]
         if self.stage_name(token) != stage:
             raise ValueError('Expected the private stage for this connection')
         label_hash = hashlib.sha256(json.dumps(label, sort_keys=True).encode('utf-8')).hexdigest()
         self.receiver_publication('prepare', token=token, manifest=accepted, label_sha256=label_hash,
-                                  verification=self.step.verification,
+                                  verification=self.step.verification, label_name=label_name,
                                   directory_mode=self.step.publication_mode_for(True))
 
     def pull_directory(self, payload, path, accepted, execution_lock):
@@ -583,13 +620,31 @@ class RemoteRsyncAdapter(SFTPAdapter):
             return
         argv[1:1] = ['--info=progress2,name0', '--outbuf=L', '--no-human-readable']
         with rsync_progress(reporter.observe) as output:
-            subprocess.run(argv, input=entries, check=True, stdout=output, stderr=subprocess.PIPE,
-                           env=dict(os.environ, LC_ALL='C'), pass_fds=execution_lock.pass_fds)
+            with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.PIPE,
+                                  env=dict(os.environ, LC_ALL='C'), pass_fds=execution_lock.pass_fds) as process:
+                try:
+                    while True:
+                        try:
+                            _, errors = process.communicate(entries, timeout=1)
+                            break
+                        except subprocess.TimeoutExpired:
+                            entries = None
+                            reporter.check()
+                except BaseException:
+                    if process.poll() is None:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                    raise
+                if process.returncode:
+                    raise subprocess.CalledProcessError(process.returncode, argv, stderr=errors)
 
     def copy(self, source, relative, accepted):
         self.prepare_stage(relative)
         remote = self.remote_directory(relative)
-        subprocess.run(['rsync', '-r', '--delete', '--protect-args', '--exclude=/.ready', '--exclude=/' + LABEL, '--exclude=/.landing_zones/',
+        subprocess.run(['rsync', '-r', '--delete', '--protect-args', *('--exclude=/' + item for item in PACKAGE_FILES), '--exclude=/.landing_zones/',
                         '-e', shlex.join(self.ssh_command()), '--', str(source) + '/', remote],
                        check=True, capture_output=True, text=True, timeout=3600,
                        pass_fds=self.execution_lock.pass_fds if getattr(self, 'execution_lock', None) else ())

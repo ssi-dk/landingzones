@@ -344,6 +344,14 @@ class Config:
         return Path(_expand_path(str(origin))).resolve().parent.joinpath(configured).resolve()
 
     @property
+    def monitoring_admin_token_file(self):
+        configured = self._get_value('monitoring_admin_token_file', 'LZ_MONITORING_ADMIN_TOKEN_FILE', '')
+        if not configured:
+            return None
+        origin = self._config_file or _default_config_file()
+        return (Path(origin).resolve().parent if origin else Path.cwd()) / configured
+
+    @property
     def monitoring_ingest_interval(self):
         """Seconds between monitoring ingestion passes."""
         value = float(self._get_setting(

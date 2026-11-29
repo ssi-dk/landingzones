@@ -220,8 +220,13 @@ monitoring_database_url: sqlite:///output/landingzones-monitoring.sqlite
 ```
 
 The same value can be supplied with `--database-url` or
-`LZ_MONITORING_DATABASE_URL`. Keep the SQLite file on a host-local filesystem;
-schema version 1 does not claim support for other database backends.
+`LZ_MONITORING_DATABASE_URL`. Keep each SQLite file on a host-local filesystem.
+For a shared report database, give each ingestor and report the same
+`postgresql+psycopg://` connection. The standalone bundle includes the driver.
+For a Python installation, install the `monitoring-postgres` extra. Use a
+database credential supplied by the service account rather than committing it
+in the connection URL. The configured database determines which history is
+shared. Each runtime continues to own its execution controls locally.
 
 Synchronize current Transfer Definitions separately from operational events,
 then ingest one or more independently produced spools:
@@ -249,6 +254,36 @@ Start the live service with:
 
 ```bash
 landingzones monitor serve --host 127.0.0.1 --port 8080
+```
+
+The read-only page shows route discovery, active transfers and dated completion
+history. Set `monitoring_admin_token_file` in the execution configuration to
+enable the separate admin view when the token file is present. The file must
+be owned by the service account and private to it. Use a 32–128 character
+URL-safe token and serve the administration interface over trusted HTTPS or a
+local connection. Admin can drain, pause or resume admission, pause or cancel
+individual requests, acknowledge issue occurrences, and watch a run or tag.
+Watches surface new matching completions in the dashboard. A transfer paused
+before source cleanup can keep private staged data for resume. A request that
+may already have changed custody completes its recovery path.
+
+For native execution, put `.landing-zones.dont-move` in the run folder before
+making the folder visible to discovery. Remove it when the package is ready
+for pickup. Use `archive_handoff_label=TRUE` in the transfer table for routes
+that publish to a terminal folder. Before final promotion the private stage
+renames `.landingzones-package.json` to `.landingzones-package.archived.json`.
+A later export admits the folder with a fresh label and retains the archived
+label as provenance. Intermediate routes keep the active label.
+
+Use `run_tag_rules` in the execution YAML for package tags. A rule can include
+`name_glob`, a package-relative `file_exists`, or both. When both are present,
+both must match. For example:
+
+```yaml
+run_tag_rules:
+  - tag: review
+    name_glob: "run-*"
+    file_exists: sample-sheet.csv
 ```
 
 To run ingestion and reporting in one service, configure explicit schema-v1

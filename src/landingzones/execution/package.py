@@ -4,10 +4,13 @@ import json
 import uuid
 
 LABEL = '.landingzones-package.json'
+ARCHIVED_LABEL = '.landingzones-package.archived.json'
+HOLD_MARKER = '.landing-zones.dont-move'
+PACKAGE_FILES = ('.ready', LABEL, ARCHIVED_LABEL, HOLD_MARKER)
 
 
 def is_metadata(path):
-    return path in ('.ready', LABEL, '.landing_zones') or path.startswith('.landing_zones/')
+    return path in (*PACKAGE_FILES, '.landing_zones') or path.startswith('.landing_zones/')
 
 
 def version(contents):
@@ -37,7 +40,7 @@ def admit(contents, previous=None, policy='strict', itinerary=None, verification
         raise ValueError('Unverifiable or changed package label; explicit relabel admission is required')
     if valid:
         # Only understood fields are promoted; retain the old label as evidence.
-        label = {key: previous[key] for key in ('package_id', 'transfer_run_id', 'parent_package_ids', 'sequencing_run_id', 'itinerary', 'history') if key in previous}
+        label = {key: previous[key] for key in ('package_id', 'transfer_run_id', 'parent_package_ids', 'sequencing_run_id', 'itinerary', 'history', 'tags') if key in previous}
         if 'sequencing_run_id' in label and not isinstance(label['sequencing_run_id'], str):
             raise ValueError('Invalid sequencing run identity')
         if not isinstance(label.get('parent_package_ids', []), list) or not all(isinstance(x, str) and x for x in label.get('parent_package_ids', [])):

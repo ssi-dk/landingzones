@@ -901,6 +901,48 @@ def test_monitoring_api_queries_current_database_state_on_every_request(tmp_path
     assert "Last queried:" in html_body
 
 
+def test_dashboard_admin_controls_notifications_and_issue_acknowledgements(tmp_path):
+    database_url = f"sqlite:///{tmp_path / 'monitoring.sqlite'}"
+    definition = TransferDefinition(identifier="route", runtime_id="runtime", system="host",
+                                    user="operator", source="/source", destination="/destination")
+    sync_transfer_definitions(database_url, [definition])
+    token_file = tmp_path / "token"
+    token_file.write_text("a" * 32)
+    token_file.chmod(0o600)
+    application = MonitoringApplication(database_url, tmp_path, ("runtime",), token_file)
+    token = "Bearer " + "a" * 32
+
+    def command(scope, target, action, authorization=token):
+        return application.operate(authorization, json.dumps(dict(scope=scope, target=target, action=action)))[0]
+
+    assert "<svg" in application.respond("/")[2]
+    assert "operator-form" not in application.respond("/")[2]
+    assert 'id="operator-form"' in application.respond("/admin")[2]
+    assert command("routes", "route", "drain", "") == 401
+    assert command("routes", "another", "drain") == 400
+    assert command("routes", "route", "drain") == 200
+    assert application.operator.admission("route") == "drain"
+    assert command("watches", "tag:review", "watch") == 200
+
+    scheduled_time = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    complete = create_transfer_event("route", "host", "runtime", "operator", "completed", "cleanup",
+                                     run_id=str(uuid.uuid4()), attempt_id=str(uuid.uuid4()), run_name="complete",
+                                     event_time_utc=scheduled_time, tags="review")
+    failed = create_transfer_event("route", "host", "runtime", "operator", "failed", "transfer",
+                                   run_id=str(uuid.uuid4()), attempt_id=str(uuid.uuid4()), run_name="failure")
+    spool = tmp_path / "events.tsv"
+    spool.write_text(EVENT_HEADER + "\n" + "\n".join(map(event_to_tsv_row, [complete, failed])) + "\n")
+    ingest_event_spool(database_url, spool)
+
+    assert "Completion notifications" in application.respond("/")[2]
+    assert scheduled_time in application.respond("/")[2]
+    assert command("acknowledged", failed.event_id, "acknowledge") == 200
+    report = application.respond("/")[2]
+    assert "No failed runs or stale attempts in this view." in report
+    assert "failure" in report
+    assert failed.event_id in application.respond(f"/api/runs/{failed.run_id}")[2]
+
+
 def test_monitoring_report_hides_directoryless_errors_until_toggled(tmp_path):
     """The live report keeps route-only failures available without crowding the default view."""
     database_url = "sqlite:///{0}".format(tmp_path / "monitoring.sqlite")

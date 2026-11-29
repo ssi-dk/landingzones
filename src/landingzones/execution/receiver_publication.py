@@ -12,6 +12,7 @@ import uuid
 
 
 LABEL = '.landingzones-package.json'
+ARCHIVED_LABEL = '.landingzones-package.archived.json'
 # Intermediate directories are lookup anchors only. Shared receivers can grant
 # search permission on a parent while keeping its directory listing private.
 TRAVERSE = getattr(os, 'O_PATH', os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -55,10 +56,10 @@ def same_entry(parent, name, fd):
     return os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=parent, follow_symlinks=False))
 
 
-def prepare(stage, manifest, label_sha256, verification, gid, directory_mode):
+def prepare(stage, manifest, label_sha256, verification, gid, directory_mode, label_name=LABEL):
     device = os.fstat(stage).st_dev
     uid = os.geteuid()
-    if LABEL in manifest:
+    if any(key in manifest for key in (LABEL, ARCHIVED_LABEL)):
         raise ValueError('Publication label cannot be a payload entry')
 
     def visit(fd, relative, apply, seen):
@@ -69,7 +70,7 @@ def prepare(stage, manifest, label_sha256, verification, gid, directory_mode):
         if directory:
             for child in os.listdir(fd):
                 key = relative + '/' + child if relative else child
-                entry = {'kind': 'file'} if key == LABEL else manifest.get(key)
+                entry = {'kind': 'file'} if key == label_name else manifest.get(key)
                 if not entry:
                     raise ValueError('Unexpected entry in private stage')
                 before = os.stat(child, dir_fd=fd, follow_symlinks=False)
@@ -90,7 +91,7 @@ def prepare(stage, manifest, label_sha256, verification, gid, directory_mode):
         else:
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise ValueError('Expected an exclusively staged regular file')
-            if relative == LABEL:
+            if relative == label_name:
                 if file_digest(fd) != label_sha256:
                     raise ValueError('Staged package label differs from receipt')
             else:
@@ -111,7 +112,7 @@ def prepare(stage, manifest, label_sha256, verification, gid, directory_mode):
                     raise PermissionError('Receiver did not apply publication group and mode')
             os.fsync(fd)  # Files and children are durable before the enclosing directory.
 
-    expected = set(manifest) | {LABEL}
+    expected = set(manifest) | {label_name}
     for apply in (False, True):
         seen = set()
         visit(stage, '', apply, seen)
@@ -140,6 +141,9 @@ def execute(operation, request):
         if str(uuid.UUID(token)) != token or request['verification'] not in ('size', 'checksum'):
             raise ValueError('Invalid stage identity or verification policy')
         mode = request['directory_mode']
+        label_name = request.get('label_name', LABEL)
+        if label_name not in (LABEL, ARCHIVED_LABEL):
+            raise ValueError('Unsupported publication label name')
         if mode not in (0o770, 0o2770):
             raise ValueError('Unsupported publication directory mode')
         with opened(parent, '.landingzones-staging-' + name, DIRECTORY) as private:
@@ -153,18 +157,18 @@ def execute(operation, request):
                     raise ValueError('Receiver stage crossed a filesystem boundary')
                 # Hold a writable regular-file lock for NFS clients. If a caller
                 # loses SSH, another helper cannot race this one into publication.
-                before = os.stat(LABEL, dir_fd=stage, follow_symlinks=False)
+                before = os.stat(label_name, dir_fd=stage, follow_symlinks=False)
                 if not stat.S_ISREG(before.st_mode):
                     raise ValueError('Expected a regular receipt label')
-                with opened(stage, LABEL, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW) as label:
+                with opened(stage, label_name, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW) as label:
                     info = os.fstat(label)
                     if not os.path.samestat(info, before) or info.st_nlink != 1 or info.st_uid != os.geteuid():
                         raise ValueError('Expected an owned private receipt label')
                     fcntl.flock(label, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    if not same_entry(private, token, stage) or not same_entry(stage, LABEL, label):
+                    if not same_entry(private, token, stage) or not same_entry(stage, label_name, label):
                         raise ValueError('Staged package identity changed')
-                    prepare(stage, request['manifest'], request['label_sha256'], request['verification'], gid, mode)
-                    if not same_entry(private, token, stage) or not same_entry(stage, LABEL, label):
+                    prepare(stage, request['manifest'], request['label_sha256'], request['verification'], gid, mode, label_name)
+                    if not same_entry(private, token, stage) or not same_entry(stage, label_name, label):
                         raise ValueError('Staged package identity changed')
                     os.fsync(private)
                     os.fsync(queue)

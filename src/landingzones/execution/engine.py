@@ -4,6 +4,7 @@ import copy
 from dataclasses import replace
 from datetime import datetime, timezone
 import fcntl
+from fnmatch import fnmatchcase
 import hashlib
 import os
 import json
@@ -11,12 +12,14 @@ from pathlib import Path
 import warnings
 
 from landingzones.transfer_events import EVENT_HEADER, create_transfer_event, event_to_tsv_row, new_identifier
+from landingzones.transfer_definitions import normalize_tags
+from landingzones.operator_state import OperatorState, TransferInterrupted
 from .adapters import adapter, manifest, matches
 from .model import Step, load_settings, load_steps, local_root, name, resolve_local_endpoint
-from .package import LABEL, admit
+from .package import ARCHIVED_LABEL, HOLD_MARKER, LABEL, admit
 from .source import Source
 from .progress import Progress, phase_heartbeat
-from .storage import StateStore
+from .storage import StateStore, TransferBusy
 
 
 def now():
@@ -48,6 +51,7 @@ class Executor:
     def __init__(self, config_file):
         self.settings = load_settings(config_file)
         self.store = StateStore(self.settings['state_dir'], self.settings['max_concurrent_transfers'])
+        self.operator = OperatorState(self.store.root)
         if self.store.root.exists():
             for path in self.store.root.glob('*.json'):
                 if json.loads(path.read_text()).get('schema_version') != 2:
@@ -75,7 +79,7 @@ class Executor:
                 endpoints.add(str(Path(local_root(intake_source)).parent))
             for path in sorted(self.store.root.glob('*.json')):
                 state = json.loads(path.read_text())
-                if state['status'] != 'completed' and state['deliveries'][0]['flow_group'] == connection:
+                if state['status'] not in ('completed', 'cancelled') and state['deliveries'][0]['flow_group'] == connection:
                     pending.append(state)
                     for work in self._work(state):
                         endpoints.update((work['definition']['source'], work['definition']['destination']))
@@ -122,7 +126,7 @@ class Executor:
             if source != Path(step.source) / payload:
                 intake_step = replace(step, identifiers='intake:' + step.identifiers, source=str(source.parent), destination=step.source,
                                       adapter='local', operation=intake['operation'], readiness_policy='producer_marker',
-                                      publication_group='', publication_directory_mode='')
+                                      publication_group='', publication_directory_mode='', archive_handoff_label=False)
                 admission_step = intake_step
         for work in ([intake_step] if intake_step else []) + [step]:
             if not work.source.startswith(('ssh://', 'sftp://')) and not work.destination.startswith(('ssh://', 'sftp://', 'ena://')):
@@ -138,15 +142,30 @@ class Executor:
             raise ValueError('This adapter does not support request options')
         if observed is None:
             with Source(admission_step, self.settings) as source:
+                if source.held(payload):
+                    raise ValueError('Package is held by ' + HOLD_MARKER)
                 if not source.ready(payload):
                     raise ValueError('Producer completion marker .ready is required')
                 contents, previous = source.inspect(payload), source.label(payload)
+                archived = source.archived_label(payload) if previous is None else None
         else:
             # Discovery already read this inventory and label while holding the
             # route guards. Transfer checks the source again before sending bytes.
-            contents, previous = observed
+            contents, previous, archived = observed
         label = admit(contents, previous, step.admission_policy, request.get('itinerary'),
                       verification=step.verification)
+        if archived is not None:
+            label['source_metadata'] = {'archived_handoff_label': archived}
+        previous_tags = label.get('tags', [])
+        if not isinstance(previous_tags, list) or not all(isinstance(tag, str) for tag in previous_tags):
+            raise ValueError('Package tags must be a list of strings')
+        tags = normalize_tags(previous_tags + [
+            rule['tag'] for rule in self.settings['run_tag_rules']
+            if fnmatchcase(payload, rule.get('name_glob', '*'))
+            and ('file_exists' not in rule or contents.get(rule['file_exists'], {}).get('kind') == 'file')
+        ])
+        if tags:
+            label['tags'] = list(tags)
         adapter_request = transport.prepare_request(options, contents) if hasattr(transport, 'prepare_request') else {}
         # An unlabelled package has a stable local admission key until it receives a label.
         identity = previous.get('package_id') if isinstance(previous, dict) and previous.get('package_id') == label['package_id'] else None
@@ -181,6 +200,8 @@ class Executor:
             return self._submit(request)
 
     def _submit(self, request, observed=None):
+        if self.operator.admission(self._connection(request)):
+            raise TransferBusy('Operator has held admission on this route')
         serialized = json.dumps(request, sort_keys=True)
         key = request.get('idempotency_key')
         if not isinstance(key, str) or not key:
@@ -234,6 +255,8 @@ class Executor:
         recorded = self.store.read(request_id)
         self._validate_state(recorded)
         connection = recorded['deliveries'][0]['flow_group']
+        if self.operator.admission(connection):
+            raise TransferBusy('Operator has held admission on this route')
         with self.store.locked(connection):
             state = self.store.read(request_id)
             if state['deliveries'][0]['flow_group'] != connection:
@@ -264,12 +287,23 @@ class Executor:
 
     def _discover(self, step, pending):
         connection = step.flow_group
-        results = [self._resume(state) for state in pending]
+        results = []
+        for state in pending:
+            if self.operator.admission(connection):
+                break
+            results.append(self._resume(state))
+        if self.operator.admission(connection):
+            return {'connection': connection, 'results': results, 'status': 'completed', 'held': True}
         with Source(step, self.settings) as source:
             candidates = source.names()
             resumed = {r['payload_name'] for r in results}
             for payload in candidates:
+                if self.operator.admission(connection):
+                    break
                 if payload in resumed:
+                    continue
+                if source.held(payload):
+                    results.append({'payload_name': payload, 'status': 'waiting', 'reason': HOLD_MARKER})
                     continue
                 if not source.ready(payload):
                     results.append({'payload_name': payload, 'status': 'waiting', 'reason': 'producer readiness'})
@@ -278,12 +312,17 @@ class Executor:
                 contents = source.inspect(payload)
                 fingerprint = version(contents)
                 label = source.label(payload)
+                archived = source.archived_label(payload) if label is None else None
                 identity = label.get('package_id', '') if isinstance(label, dict) else ''
                 token = json.dumps([step.record(), payload, fingerprint, identity], sort_keys=True)
                 request = {'idempotency_key': 'discovery:' + hashlib.sha256(token.encode()).hexdigest(),
                            'payload_name': payload, 'connection': connection}
                 try:
-                    results.append(self._submit(request, (contents, label)))
+                    results.append(self._submit(request, (contents, label, archived)))
+                except TransferBusy:
+                    if self.operator.admission(connection):
+                        break
+                    raise
                 except (ValueError, OSError) as exc:
                     results.append({'payload_name': payload, 'status': 'blocked', 'reason': str(exc)})
         return {'connection': connection, 'results': results,
@@ -335,7 +374,7 @@ class Executor:
             event_time_utc=datetime.now(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z'),
             run_id=state['run_id'], attempt_id=attempt['attempt_id'], run_name=state['payload_name'],
             flow_group=step.flow_group, source_path=step.source, destination_path=step.destination,
-            message=json.dumps(details))
+            message=json.dumps(details), tags=','.join(state['label'].get('tags', [])))
         try:
             spool = Path(self.settings['event_spool'])
             spool.parent.mkdir(parents=True, exist_ok=True)
@@ -367,6 +406,11 @@ class Executor:
             attempt['elapsed_seconds'] = (datetime.fromisoformat(attempt['finished_at']) - datetime.fromisoformat(attempt['started_at'])).total_seconds()
             self.store.save(state)
             return True
+        except TransferInterrupted as exc:
+            attempt.update(status='interrupted', finished_at=now())
+            work['attempt_limit'][phase] += 1
+            self._operator_stop(state, work, str(exc))
+            return False
         except Exception as exc:
             attempt.update(status='failed', finished_at=now(), error=str(exc),
                            retryable=not isinstance(exc, (ValueError, FileExistsError)))
@@ -374,6 +418,26 @@ class Executor:
             self.store.save(state)
             self._event(state, work, attempt, 'failed', phase, str(exc))
             return False
+
+    def _operator_instruction(self, state):
+        # Once cleanup or publication may have changed custody, finish recovery.
+        if any(item.get('cleanup_intent') or item.get('promotion_intent') or item.get('cleaned')
+               or item.get('published') or any(a['phase'] == 'cleanup' for a in item['attempts'])
+               for item in self._work(state)):
+            return ''
+        return self.operator.request(state['deliveries'][0]['flow_group'], state['request_id'])
+
+    def _operator_stop(self, state, work, command=None):
+        command = self._operator_instruction(state) if command is None else command
+        if not command:
+            return False
+        status = 'cancelled' if command == 'cancel' else 'paused'
+        if state['status'] != status:
+            state['status'] = state['deliveries'][0]['status'] = status
+            self.store.save(state)
+            if work['attempts']:
+                self._event(state, work, work['attempts'][-1], 'waiting', 'transfer', 'Operator ' + status)
+        return True
 
     def _execute_work(self, state, work):
         accepted = (work.get('published') and state.get('adapter_request')
@@ -387,19 +451,27 @@ class Executor:
             source_step = replace(step, verification='checksum')
         payload = state['payload_name']
         remote_move = step.sftp_publication and step.operation == 'move'
+        label_name = ARCHIVED_LABEL if step.archive_handoff_label else LABEL
+
+        def check_transfer_control():
+            command = self._operator_instruction(state)
+            if command:
+                raise TransferInterrupted(command)
+
         # Each phase opens its own transport so connectivity failures are recorded.
         def transfer():
             with adapter(step, self.settings) as transport, Source(source_step, self.settings) as source:
                 transport.execution_lock = self.store.execution_lock
                 attempt = work['attempts'][-1]
                 progress = Progress(state, lambda sample: self._event(
-                    state, work, attempt, 'started', 'transfer', progress=sample))
+                    state, work, attempt, 'started', 'transfer', progress=sample), check_transfer_control)
                 transport.progress = progress
                 if step.rsync_source_pull:
                     source.transport.progress = progress
                 stage = transport.stage_name(work['step_id'])
                 if getattr(transport, 'publication_mode', 'rename') == 'rename' and transport.exists(payload):
                     raise FileExistsError('Destination conflict')
+                check_transfer_control()
                 if source.inspect(payload) != state['manifest']:
                     raise ValueError('Source changed since acceptance')
                 cache = self.store.root / 'source-cache' / work['step_id']
@@ -435,6 +507,8 @@ class Executor:
                 self.store.save(state)
         if not work.get('staged') and not self._phase(state, work, 'transfer', transfer):
             return
+        if self._operator_stop(state, work):
+            return
         def clean():
             with adapter(step, self.settings) as transport, Source(source_step, self.settings) as source:
                 stage = transport.stage_name(work['step_id'])
@@ -444,6 +518,8 @@ class Executor:
                     transport.prepare_publication(stage, state['manifest'])
                 if hasattr(transport, 'check_move_publication'):
                     transport.check_move_publication(stage, payload)
+                work['cleanup_intent'] = True
+                self.store.save(state)
                 source.remove(payload, state['manifest'])
                 work['cleaned'] = True
                 self.store.save(state)
@@ -457,13 +533,21 @@ class Executor:
                 if transport.exists(stage):
                     if rename_publication and transport.exists(payload):
                         raise FileExistsError('Destination conflict')
+                    if step.archive_handoff_label:
+                        transport.archive_label(stage)
                     if step.batched_publication:
-                        transport.prepare_verified_publication(stage, state['manifest'], work['output_label'])
+                        if step.archive_handoff_label:
+                            transport.prepare_verified_publication(stage, state['manifest'], work['output_label'], label_name)
+                        else:
+                            transport.prepare_verified_publication(stage, state['manifest'], work['output_label'])
                     else:
                         if not matches(transport.inspect(stage), state['manifest'], step.verification):
                             raise ValueError('Staging changed; publication refused')
                         if step.publication_group or remote_move:
-                            transport.prepare_publication(stage, state['manifest'])
+                            if step.archive_handoff_label:
+                                transport.prepare_publication(stage, state['manifest'], label_name)
+                            else:
+                                transport.prepare_publication(stage, state['manifest'])
                     work['promotion_intent'] = True
                     self.store.save(state)
                     receipt = transport.promote(stage, payload)
@@ -478,7 +562,7 @@ class Executor:
                     # already collected the output. Retain the source for reconciliation.
                     if not transport.exists(payload) or transport.inspect(payload) != state['manifest']:
                         raise ValueError('Remote delivery cannot be confirmed after interruption; source retained')
-                    with transport.sftp.open(transport.path(payload) + '/' + LABEL, 'rb') as label:
+                    with transport.sftp.open(transport.path(payload) + '/' + label_name, 'rb') as label:
                         if json.load(label) != work['output_label']:
                             raise ValueError('Remote publication label changed; source retained')
                 if remote_move:
@@ -523,8 +607,14 @@ class Executor:
         if state['status'] == 'completed':
             return state
         for work in self._work(state):
+            if self._operator_stop(state, work):
+                return state
+            if state['status'] in ('paused', 'cancelled'):
+                state['status'] = 'accepted'
             self._execute_work(state, work)
             if work['status'] != 'completed':
+                if state['status'] in ('paused', 'cancelled'):
+                    return state
                 state['status'] = 'blocked'
                 state['deliveries'][0]['status'] = 'blocked'
                 self.store.save(state)

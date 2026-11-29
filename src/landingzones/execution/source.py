@@ -7,7 +7,7 @@ import stat
 
 from .adapters import RemoteRsyncAdapter, SFTPAdapter, manifest, cleanup, digest
 from .model import local_root, name
-from .package import LABEL, is_metadata
+from .package import ARCHIVED_LABEL, HOLD_MARKER, LABEL
 
 
 class Source:
@@ -47,6 +47,18 @@ class Source:
         marker = self.root / payload / '.ready'
         return marker.is_file() and not marker.is_symlink()
 
+    def held(self, payload):
+        relative = payload + '/' + HOLD_MARKER
+        if self.remote:
+            try:
+                self.transport.check_path(self.transport.path(relative))
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    return False
+                raise
+            return True
+        return (self.root / relative).exists() or (self.root / relative).is_symlink()
+
     def inspect(self, payload):
         archive = payload + '/.landing_zones/landingzone-run-archive.tar'
         if (self.transport.exists(archive) if self.remote else (self.root / archive).exists()):
@@ -62,9 +74,23 @@ class Source:
             with self.transport.sftp.open(self.transport.path(relative), 'rb') as handle:
                 return handle.read().decode('utf-8')
         path = self.root / relative
+        local_root(str(path.parent))
         if path.is_symlink():
             raise ValueError('Label symlink refused')
-        return path.read_text() if path.exists() else None
+        if not path.exists():
+            return None
+        if not path.is_file():
+            raise ValueError('Package metadata must be a regular file')
+        return path.read_text()
+
+    def archived_label(self, payload):
+        raw = self.read(payload + '/' + ARCHIVED_LABEL)
+        if raw is None:
+            return None
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return {'unparsed_label': raw}
 
     def label(self, payload):
         raw = self.read(payload + '/' + LABEL)
@@ -126,7 +152,7 @@ class Source:
                 t.sftp.remove(t.path(relative))
             else:
                 raise ValueError('Special metadata file refused')
-        for key in (LABEL, '.ready', '.landing_zones'):
+        for key in (LABEL, ARCHIVED_LABEL, '.ready', '.landing_zones'):
             if t.exists(payload + '/' + key):
                 remove_metadata(payload + '/' + key)
         t.sftp.rmdir(t.path(payload))

@@ -15,6 +15,7 @@ ROUTE_STATES = {
 WAIT_REASONS = {
     'slots': 'Waiting for a slot', 'overlapping_queue': 'Waiting for a shared queue',
     'external_contention': 'Deferred by another lock holder',
+    'operator_hold': 'Held by operator',
 }
 MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
 

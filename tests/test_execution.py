@@ -17,7 +17,8 @@ import yaml
 from landingzones.execution.engine import Executor
 from landingzones.execution.adapters import LocalAdapter
 from landingzones.execution import adapters, source as source_module
-from landingzones.execution.package import LABEL, admit
+from landingzones.execution.package import ARCHIVED_LABEL, HOLD_MARKER, LABEL, admit
+from landingzones.execution.storage import TransferBusy
 from landingzones.execution.storage import StateStore
 
 
@@ -71,6 +72,74 @@ def test_copy_receipt_retains_source_and_deduplicates_other_callers(setup):
     assert executor.submit(dict(request, idempotency_key='another')) == state
     assert not (root / 'a/run-123').exists()
     assert executor.discover('a')['results'][0]['request_id'] == state['request_id']
+
+
+def test_terminal_label_retry_and_reexport_preserve_provenance(setup, monkeypatch):
+    root, payload, rows, write, config, request = setup
+    rows[0]['archive_handoff_label'] = 'FALSE'
+    rows.append(dict(rows[0], identifiers='terminal', flow_group='terminal', source=str(root / 'a'),
+                     destination=str(root / 'b'), readiness_policy='managed_ready', archive_handoff_label='TRUE'))
+    (root / 'export').mkdir()
+    rows.append(dict(rows[0], identifiers='again', flow_group='again', source=str(root / 'b'),
+                     destination=str(root / 'export'), readiness_policy='managed_ready'))
+    write()
+    settings = yaml.safe_load(config.read_text())
+    settings['run_tag_rules'] = [{'tag': 'review', 'name_glob': 'run-*', 'file_exists': 'data.txt'}]
+    config.write_text(yaml.safe_dump(settings))
+    executor = Executor(config)
+    first = executor.submit(request)
+    assert (root / 'a/run-123' / LABEL).is_file()
+
+    promote = LocalAdapter.promote
+    with monkeypatch.context() as patch:
+        def interrupt(adapter, relative, final):
+            assert (adapter.root / relative / ARCHIVED_LABEL).is_file()
+            raise OSError('Interruption after archiving')
+        patch.setattr(LocalAdapter, 'promote', interrupt)
+        blocked = executor.submit(dict(request, connection='terminal', idempotency_key='terminal'))
+    assert blocked['status'] == 'blocked'
+    assert LocalAdapter.promote is promote
+    assert executor.resume(blocked['request_id'])['status'] == 'completed'
+    published = root / 'b/run-123'
+    assert not (published / LABEL).exists()
+    assert json.loads((published / ARCHIVED_LABEL).read_text())['package_id'] == first['payload_id']
+
+    (published / 'data.txt').write_text('updated after delivery')
+    exported = executor.discover('again')['results'][0]
+    assert exported['status'] == 'completed'
+    assert exported['payload_id'] != first['payload_id']
+    assert exported['label']['tags'] == ['review']
+    assert exported['label']['source_metadata']['archived_handoff_label']['package_id'] == first['payload_id']
+    assert ARCHIVED_LABEL not in exported['manifest']
+
+
+def test_hold_route_and_cancel_request_before_publication(setup, monkeypatch):
+    root, payload, _, _, config, request = setup
+    executor = Executor(config)
+    (payload / HOLD_MARKER).touch()
+    assert executor.discover('a')['results'][0]['reason'] == HOLD_MARKER
+    with pytest.raises(ValueError, match='held'):
+        executor.submit(request)
+    (payload / HOLD_MARKER).unlink()
+    executor.operator.change('routes', 'a', 'drain')
+    assert executor.discover('a')['held'] is True
+    with pytest.raises(TransferBusy):
+        executor.submit(request)
+    executor.operator.change('routes', 'a', 'resume')
+
+    copy = LocalAdapter.copy
+    with monkeypatch.context() as patch:
+        def cancel(adapter, source, relative, accepted):
+            executor.operator.change('routes', 'a', 'cancel')
+            return copy(adapter, source, relative, accepted)
+        patch.setattr(LocalAdapter, 'copy', cancel)
+        cancelled = executor.submit(request)
+    assert cancelled['status'] == 'cancelled'
+    assert payload.exists() and not (root / 'a/run-123').exists()
+    executor.operator.change('routes', 'a', 'resume')
+    assert executor.resume(cancelled['request_id'])['status'] == 'cancelled'
+    executor.operator.change('requests', cancelled['request_id'], 'resume')
+    assert executor.resume(cancelled['request_id'])['status'] == 'completed'
 
 
 @pytest.mark.parametrize('directory_mode', ['', '2770'])
@@ -357,8 +426,11 @@ def filesystem_sftp(monkeypatch):
             return open(path, mode)
         def get(self, source, target):
             shutil.copyfile(source, target)
-        def put(self, source, target, confirm=True):
+        def put(self, source, target, confirm=True, callback=None):
             shutil.copyfile(source, target)
+            if callback:
+                size = Path(source).stat().st_size
+                callback(size, size)
         def mkdir(self, path, mode=0o700):
             Path(path).mkdir(mode=mode)
         def rmdir(self, path):
@@ -445,7 +517,28 @@ def test_rsync_pull_uses_private_stage_and_preserves_source_on_failure(setup, fi
         pytest.fail('Direct rsync pulls must bypass individual SFTP downloads')
 
     monkeypatch.setattr(filesystem_sftp, 'get', no_get)
-    monkeypatch.setattr(adapters.subprocess, 'run', transfer)
+    class FakeRsync:
+        def __init__(self, argv, *, pass_fds, **kwargs):
+            self.args = argv
+            self.pass_fds = pass_fds
+            self.returncode = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def communicate(self, input, timeout):
+            try:
+                transfer(self.args, input=input, pass_fds=self.pass_fds)
+            except subprocess.CalledProcessError as error:
+                self.returncode = error.returncode
+                return None, error.stderr
+            self.returncode = 0
+            return None, b''
+
+    monkeypatch.setattr(adapters.subprocess, 'Popen', FakeRsync)
     state = executor.submit(request)
     assert state['status'] == 'blocked' and step(state)['attempts'][-1]['phase'] == 'transfer'
     assert payload.is_dir() and not (root / 'a' / payload.name).exists()

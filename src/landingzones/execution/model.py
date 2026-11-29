@@ -30,6 +30,7 @@ class Step:
     admission_policy: str = 'strict'
     publication_group: str = ''
     publication_directory_mode: str = ''
+    archive_handoff_label: bool = False
 
     @property
     def rsync_source_pull(self):
@@ -57,6 +58,8 @@ class Step:
             del value['publication_group']
         if not self.publication_directory_mode:
             del value['publication_directory_mode']
+        if not self.archive_handoff_label:
+            del value['archive_handoff_label']
         return value
 
 
@@ -142,6 +145,22 @@ def load_settings(config_file, *, resolve_credentials=True, validate_context=Tru
         str(Path(resolve_local_endpoint(destination, settings.get('local_path_base'))))
         for destination in destinations
     ]
+    rules = settings.setdefault('run_tag_rules', [])
+    if not isinstance(rules, list):
+        raise ValueError('run_tag_rules must be a list')
+    for rule in rules:
+        if (not isinstance(rule, dict) or set(rule) - {'tag', 'name_glob', 'file_exists'}
+                or not re.fullmatch(r'[a-z0-9][a-z0-9_.-]{0,63}', str(rule.get('tag', '')))
+                or not (rule.get('name_glob') or rule.get('file_exists'))):
+            raise ValueError('Run tag rules require a tag and a name_glob or file_exists condition')
+        for key in ('name_glob', 'file_exists'):
+            if key not in rule:
+                continue
+            value = rule[key]
+            if not isinstance(value, str) or not value or any(char in value for char in '\0\n\r'):
+                raise ValueError('Run tag condition must be a nonempty string')
+            if key == 'file_exists' and any(part in ('', '.', '..') for part in value.split('/')):
+                raise ValueError('Run tag file_exists must be a package-relative path')
     for key in ('transfers_file', 'state_dir', 'event_spool'):
         value = Path(settings[key])
         settings[key] = str((path.parent / value).resolve()) if not value.is_absolute() else str(value)
@@ -177,6 +196,10 @@ def load_steps(settings, *, validate_credentials=True):
             values = {key: row[key] for key in Step.__dataclass_fields__ if row.get(key)}
             values['step_order'] = int(values['step_order'])
             values['max_attempts'] = int(values.get('max_attempts', 3))
+            archive_label = values.pop('archive_handoff_label', 'false').lower()
+            if archive_label not in ('true', 'false'):
+                raise ValueError('archive_handoff_label requires TRUE or FALSE')
+            values['archive_handoff_label'] = archive_label == 'true'
             step = Step(**values)
             identity = (step.runtime_id, step.identifiers)
             if identity in identities:
@@ -185,6 +208,8 @@ def load_steps(settings, *, validate_credentials=True):
             if step.adapter not in ('local', 'rsync', 'sftp', 'ena') or step.operation not in ('copy', 'move'):
                 raise ValueError('Unsupported adapter or operation')
             if step.adapter == 'ena':
+                if step.archive_handoff_label:
+                    raise ValueError('Handoff label archiving requires a folder destination')
                 if step.operation != 'copy' or step.verification != 'checksum':
                     raise ValueError('ENA requires copy with checksum verification; uploads are not archival completion')
                 if '://' in step.source or not step.destination.startswith('ena://'):

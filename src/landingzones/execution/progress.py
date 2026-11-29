@@ -19,12 +19,13 @@ class Progress:
                     files_total=sum(item['kind'] == 'file' for item in state['manifest'].values()),
                     rate_bytes_per_second=None, eta_seconds=None)
 
-    def __init__(self, state, emit):
+    def __init__(self, state, emit, check=None):
         self.sample = self.totals(state)
         self.emit = emit
         self.latest = 0
         self.previous = 0
         self.since = None
+        self.check = check or (lambda: None)
 
     def observe(self, done):
         if not self.latest <= done <= self.sample['bytes_total']:

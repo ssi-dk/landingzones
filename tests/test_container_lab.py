@@ -233,7 +233,7 @@ def test_sftp_adapter_probe_uses_adapter_without_executor(monkeypatch, tmp_path,
     source.mkdir()
     destination.mkdir()
     step = SimpleNamespace(source=str(source), destination=str(destination),
-                           adapter='sftp', operation='copy', identifiers='sftp_copy')
+                           adapter='sftp', operation='copy', identifiers='sftp_copy', verification='checksum')
     calls = []
 
     class FilesystemTransport(adapters.LocalAdapter):
