@@ -366,10 +366,11 @@ def _render_runs(
     admin_available=False,
     routes=(),
     local_runtime_ids=(),
+    local_system=None,
 ):
     operator = operator or {'runtime': '', 'routes': {}, 'requests': {}, 'acknowledged': {}, 'watches': {}}
     now = datetime.fromisoformat((queried_at_utc or _queried_at_utc()).replace("Z", "+00:00"))
-    diagram = route_diagram(definitions, runs, scheduler, operator, local_runtime_ids)
+    diagram = route_diagram(definitions, runs, scheduler, operator, local_runtime_ids, local_system)
     notifications = matching_notifications(runs, operator['watches'])
     search = parse_qs(query_string).get('q', [''])[-1].strip().casefold()
     if search:
@@ -432,7 +433,7 @@ def _render_runs(
             failed.append((directory_value, escape(run["transfer_identifier"]),
                            escape(_progress_text(run)), escape(failure)))
         current = next((a for a in reversed(activity) if a["runtime_id"] == run["runtime_id"]
-                        and a["transfer_identifier"] == run["transfer_identifier"]), {})
+                        and a["system"] == run["system"] and a["transfer_identifier"] == run["transfer_identifier"]), {})
         payload = current.get("progress") or current.get("previous_payload", {}).get("progress")
         rows.append(
             "<tr>"
@@ -520,7 +521,7 @@ def _render_runs(
                    '<button type="button" id="desktop-notifications" hidden>Enable desktop notifications</button>'
                    + ('<ul class="alerts">' + items + '</ul>' if items else '<p class="empty">No watched completions.</p>')
                    + '</section>' + NOTIFICATION_SCRIPT)
-    administration = admin_controls(routes, runs, issues, operator) if admin else ''
+    administration = admin_controls(routes, runs, issues, operator, local_system) if admin else ''
     return _page(
         "Landing Zones Transfer Runs", diagram + administration + _search_form(query_string, admin) + metrics + notices +
         '<section id="current"><h2>Current runs</h2><div class="run-list">' +
@@ -574,10 +575,12 @@ def _render_detail(detail, queried_at_utc=None):
 class MonitoringApplication:
     """Request boundary that queries current database state for every call."""
 
-    def __init__(self, database_url, scheduler_state_dir=None, scheduler_runtime_ids=(), admin_token_file=None):
+    def __init__(self, database_url, scheduler_state_dir=None, scheduler_runtime_ids=(), admin_token_file=None,
+                 execution_system=None):
         self.database_url = database_url
         self.scheduler_state_dir = scheduler_state_dir
         self.scheduler_runtime_ids = scheduler_runtime_ids
+        self.execution_system = execution_system
         self.operator = OperatorState(scheduler_state_dir) if scheduler_state_dir is not None else None
         if admin_token_file and (not self.operator or len(scheduler_runtime_ids) != 1):
             raise ValueError('Admin mode requires exactly one local configured runtime')
@@ -594,6 +597,7 @@ class MonitoringApplication:
         return {
             route['flow_group'] or route['transfer_identifier'] for route in definitions
             if route['enabled'] and route['runtime_id'] in self.scheduler_runtime_ids
+            and (self.execution_system is None or route['system'] == self.execution_system)
         }
 
     def operate(self, authorization, raw):
@@ -622,6 +626,8 @@ class MonitoringApplication:
             return status
         query = parse_qs(query_string)
         if query.get('runtime_id') and status['runtime_id'] not in query['runtime_id']:
+            return None
+        if query.get('system') and self.execution_system and self.execution_system not in query['system']:
             return None
         identifiers = query.get('transfer_identifier', [])
         search = query.get('q', [''])[-1].strip().casefold()
@@ -701,6 +707,7 @@ class MonitoringApplication:
                     admin_available=bool(self.token),
                     routes=self._local_routes(all_definitions),
                     local_runtime_ids=self.scheduler_runtime_ids,
+                    local_system=self.execution_system,
                 ),
             )
         return _json_response({"error": "Not found"}, status=404)
@@ -737,11 +744,12 @@ class SpoolIngestion:
 
 def serve_monitoring(database_url, host="127.0.0.1", port=8080,
                      spools=(), ingest_interval=60, scheduler_state_dir=None, scheduler_runtime_ids=(),
-                     admin_token_file=None):
+                     admin_token_file=None, execution_system=None):
     """Serve live monitoring pages until interrupted."""
     ingestor = SpoolIngestion(database_url, spools, ingest_interval)
     ingestor.poll(startup=True)
-    application = MonitoringApplication(database_url, scheduler_state_dir, scheduler_runtime_ids, admin_token_file)
+    application = MonitoringApplication(database_url, scheduler_state_dir, scheduler_runtime_ids,
+                                        admin_token_file, execution_system)
 
     class RequestHandler(BaseHTTPRequestHandler):
         def do_GET(self):

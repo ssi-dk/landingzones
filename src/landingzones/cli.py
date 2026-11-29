@@ -590,10 +590,12 @@ def _sync_monitoring_definitions(database_url, args):
         transfers_file=args.transfers,
         runtime_ids=runtime_ids,
     )
+    scope = {'scope_system': config.monitoring_execution_system} if config.monitoring_execution_system else {}
     synchronized = monitoring.sync_transfer_definitions(
         database_url,
         definitions,
         scope_runtime_ids=runtime_ids,
+        **scope,
     )
     return synchronized
 
@@ -623,6 +625,7 @@ def handle_monitor_serve(args, extra_args):
     if config.monitoring_scheduler_state_dir is not None:
         ingestion['scheduler_state_dir'] = config.monitoring_scheduler_state_dir
         ingestion['scheduler_runtime_ids'] = effective_runtime_ids(args) or config.runtime_ids
+        ingestion['execution_system'] = config.monitoring_execution_system
     if config.monitoring_admin_token_file is not None:
         ingestion['admin_token_file'] = config.monitoring_admin_token_file
     monitoring_service.serve_monitoring(

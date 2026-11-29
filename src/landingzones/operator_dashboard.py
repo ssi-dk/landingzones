@@ -18,7 +18,7 @@ def _route_label(path):
     return f'{endpoint.hostname} · {short}' if endpoint.hostname else short
 
 
-def route_diagram(definitions, runs, scheduler, controls, local_runtime_ids=()):
+def route_diagram(definitions, runs, scheduler, controls, local_runtime_ids=(), local_system=None):
     if not definitions:
         return ''
     statuses = {row['transfer_identifier']: row for row in (scheduler or {}).get('routes', [])}
@@ -26,14 +26,17 @@ def route_diagram(definitions, runs, scheduler, controls, local_runtime_ids=()):
     for run in runs:
         for attempt in run['activity']:
             if attempt['ended_at_utc'] is None and attempt['observation'] != 'stale':
-                active[attempt['runtime_id'], attempt['transfer_identifier']].append(
+                active[attempt['runtime_id'], attempt['system'], attempt['transfer_identifier']].append(
                     run['run_name'] or run['directory'] or run['run_id'])
     systems = defaultdict(list)
     for route in definitions:
         if route['source_path'] and route['destination_path']:
             systems[route['system'], route['runtime_id']].append(route)
     sections = []
-    selected_system = next((key for key in sorted(systems) if key[1] in local_runtime_ids), min(systems, default=None))
+    def owns(key):
+        return key[1] in local_runtime_ids and (local_system is None or key[0] == local_system)
+
+    selected_system = next((key for key in sorted(systems) if owns(key)), min(systems, default=None))
     for section, ((system, runtime), routes) in enumerate(sorted(systems.items())):
         nodes = sorted({route[key] for route in routes for key in ('source_path', 'destination_path')})
         incoming = {route['destination_path'] for route in routes}
@@ -63,9 +66,9 @@ def route_diagram(definitions, runs, scheduler, controls, local_runtime_ids=()):
             path = route['source_path']
             x1, y1 = positions[path]
             x2, y2 = positions[route['destination_path']]
-            report = statuses.get(identifier, {}) if scheduler and scheduler.get('runtime_id') == runtime else {}
-            names = active[runtime, identifier]
-            local = runtime in local_runtime_ids
+            local = owns((system, runtime))
+            report = statuses.get(identifier, {}) if local and scheduler and scheduler.get('runtime_id') == runtime else {}
+            names = active[runtime, system, identifier]
             state = controls['routes'].get(route['flow_group']) if local else None
             if state:
                 state = state.title()
@@ -98,7 +101,7 @@ def route_diagram(definitions, runs, scheduler, controls, local_runtime_ids=()):
             label = _route_label(path)
             related = [route['flow_group'] or route['transfer_identifier'] for route in routes
                        if route['source_path'] == path and route['enabled']]
-            group = ' data-routes="' + escape(','.join(related)) + '"' if related and runtime in local_runtime_ids else ''
+            group = ' data-routes="' + escape(','.join(related)) + '"' if related and owns((system, runtime)) else ''
             kind = 'scanning' if path in scanning else ''
             lines.append(
                 f'<g class="folder-node {kind}" transform="translate({x:.1f} {y:.1f})"{group}>'
@@ -190,7 +193,7 @@ def apply_action(operator, routes, scopes, payload):
     return operator.change(scope, target, action)
 
 
-def admin_controls(routes, runs, issues, controls):
+def admin_controls(routes, runs, issues, controls, local_system=None):
     options = ''.join(
         f'<option value="{escape(route)}">{escape(route)} · {escape(controls["routes"].get(route, "available"))}</option>'
         for route in sorted(routes))
@@ -199,6 +202,7 @@ def admin_controls(routes, runs, issues, controls):
         for run in runs if run['state'] != 'completed'
         for attempt in run['activity']
         if attempt['request_id'] and (attempt.get('flow_group') or attempt['transfer_identifier']) in routes
+        and (local_system is None or attempt['system'] == local_system)
     }
     request_options = ''.join(f'<option value="{escape(key)}">{escape(label)}</option>'
                               for key, label in sorted(requests.items(), key=lambda item: item[1]))

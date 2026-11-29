@@ -352,6 +352,12 @@ class Config:
         return (Path(origin).resolve().parent if origin else Path.cwd()) / configured
 
     @property
+    def monitoring_execution_system(self):
+        if self._yaml_config.get('execution_schema_version') != 1:
+            return None
+        return self._yaml_config.get('execution_context', {}).get('system')
+
+    @property
     def monitoring_ingest_interval(self):
         """Seconds between monitoring ingestion passes."""
         value = float(self._get_setting(

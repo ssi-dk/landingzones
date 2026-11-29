@@ -21,6 +21,7 @@ from sqlalchemy import (
     create_engine,
     case,
     func,
+    inspect,
     or_,
     delete,
     select,
@@ -85,7 +86,7 @@ transfer_definitions = Table(
     metadata,
     Column("runtime_id", String(255), primary_key=True),
     Column("transfer_identifier", String(255), primary_key=True),
-    Column("system", String(255), nullable=False, index=True),
+    Column("system", String(255), primary_key=True, index=True),
     Column("execution_user", String(255), nullable=False, index=True),
     Column("source_path", Text, nullable=True),
     Column("destination_path", Text, nullable=True),
@@ -368,7 +369,7 @@ def _activity_events(route_filters):
         else_="event",
     )
     sampled = (table.status == "started") & (telemetry != "event")
-    partition = [table.run_id, table.runtime_id, table.transfer_identifier,
+    partition = [table.run_id, table.runtime_id, table.system, table.transfer_identifier,
                  table.attempt_id, table.phase, telemetry]
     window = dict(partition_by=partition, order_by=_event_order(), rows=(None, None))
     bounds = select(
@@ -424,7 +425,7 @@ def _attempt_activity(events, now):
     for event in events:
         fields = _message_fields(event)
         request = fields.get("request_id")
-        route = (event["runtime_id"], event["transfer_identifier"],
+        route = (event["runtime_id"], event["transfer_identifier"], event["system"],
                  request if isinstance(request, str) else None)
         key = (*route, event["attempt_id"], event["phase"])
         stamp = event["event_time_utc"]
@@ -442,7 +443,7 @@ def _attempt_activity(events, now):
             attempts[key] = dict(
                 run_id=event["run_id"], runtime_id=route[0], transfer_identifier=route[1],
                 system=event["system"], execution_user=event["execution_user"], flow_group=event["flow_group"],
-                request_id=route[2], attempt_id=event["attempt_id"], phase=event["phase"],
+                request_id=route[3], attempt_id=event["attempt_id"], phase=event["phase"],
                 started_at_utc=stamp if event["status"] == "started" else None,
                 ended_at_utc=None, last_heartbeat_at_utc=None,
                 sampled_at_utc=None, progress=None,
@@ -492,7 +493,7 @@ def _attempt_activity(events, now):
     transfers = {}
     for key, item in attempts.items():
         if item["phase"] == "transfer":
-            transfers[key[:3]] = item
+            transfers[key[:-2]] = item
     for route, key in routes.items():
         item = attempts[key]
         transfer = transfers.get(route)
@@ -543,7 +544,7 @@ def _definition_values(definition, synced_at):
     }
 
 
-def sync_transfer_definitions(database_url, definitions, scope_runtime_ids=None):
+def sync_transfer_definitions(database_url, definitions, scope_runtime_ids=None, scope_system=None):
     """Synchronize current definitions, optionally within selected runtimes."""
     engine = create_monitoring_schema(database_url)
     insert = postgres_insert if engine.dialect.name == "postgresql" else sqlite_insert
@@ -556,15 +557,19 @@ def sync_transfer_definitions(database_url, definitions, scope_runtime_ids=None)
         synchronized_runtime_ids = sorted(
             definition_runtime_ids.union(scope_runtime_ids)
         )
-    current_keys = set(
-        (value["runtime_id"], value["transfer_identifier"]) for value in values
-    )
+    current_keys = {_route_key(value) for value in values}
+    if scope_system and any(value['system'] != scope_system for value in values):
+        raise ValueError('Transfer Definitions must belong to the selected system')
 
     with engine.begin() as connection:
+        key_fields = inspect(connection).get_pk_constraint(transfer_definitions.name)['constrained_columns']
         existing_statement = select(
             transfer_definitions.c.runtime_id,
+            transfer_definitions.c.system,
             transfer_definitions.c.transfer_identifier,
         )
+        if scope_system:
+            existing_statement = existing_statement.where(transfer_definitions.c.system == scope_system)
         if synchronized_runtime_ids is not None:
             if synchronized_runtime_ids:
                 existing_statement = existing_statement.where(
@@ -580,11 +585,12 @@ def sync_transfer_definitions(database_url, definitions, scope_runtime_ids=None)
             else ()
         )
         for row in existing:
-            key = (row.runtime_id, row.transfer_identifier)
+            key = (row.runtime_id, row.system, row.transfer_identifier)
             if key not in current_keys:
                 connection.execute(
                     delete(transfer_definitions).where(
                         transfer_definitions.c.runtime_id == row.runtime_id,
+                        transfer_definitions.c.system == row.system,
                         transfer_definitions.c.transfer_identifier
                         == row.transfer_identifier,
                     )
@@ -594,17 +600,17 @@ def sync_transfer_definitions(database_url, definitions, scope_runtime_ids=None)
                 **definition_values
             )
             statement = statement.on_conflict_do_update(
-                index_elements=[
-                    transfer_definitions.c.runtime_id,
-                    transfer_definitions.c.transfer_identifier,
-                ],
+                index_elements=key_fields,
                 set_={
                     key: value
                     for key, value in definition_values.items()
-                    if key not in ("runtime_id", "transfer_identifier")
+                    if key not in key_fields
                 },
+                # A legacy SQLite key must never let one system overwrite another.
+                where=transfer_definitions.c.system == definition_values['system'] if scope_system else None,
             )
-            connection.execute(statement)
+            if connection.execute(statement).rowcount == 0:
+                raise ValueError('Shared monitoring needs a database with system-scoped route keys')
     return len(values)
 
 
@@ -628,10 +634,14 @@ def _transfer_paths_connect(source_path, destination_path):
 AWAITING_DOWNSTREAM = "awaiting downstream observation"
 
 
+def _route_key(row):
+    return row['runtime_id'], row['system'], row['transfer_identifier']
+
+
 def _downstream_routes(definition, definitions, native_runtime_ids):
     if definition is None or definition["is_end_point"] or not definition["destination_path"]:
         return set()
-    key = (definition["runtime_id"], definition["transfer_identifier"])
+    key = _route_key(definition)
     def connected(candidate):
         if definition["runtime_id"] in native_runtime_ids:
             # Native flow_group identifies one connection. A handoff across
@@ -646,10 +656,10 @@ def _downstream_routes(definition, definitions, native_runtime_ids):
                 and _transfer_paths_connect(candidate["source_path"], definition["destination_path"]))
 
     return {
-        (candidate["runtime_id"], candidate["transfer_identifier"])
+        _route_key(candidate)
         for candidate in definitions
         if candidate["enabled"]
-        and (candidate["runtime_id"], candidate["transfer_identifier"]) != key
+        and _route_key(candidate) != key
         and connected(candidate)
     }
 
@@ -663,13 +673,13 @@ def _run_state(events, definition, definitions, activity, native_runtime_ids):
         # Summarize the observed route. A linked worker may already be active
         # during upstream cleanup; its own activity record gives its phase.
         if any(row["ended_at_utc"] is None
-               and (row["runtime_id"], row["transfer_identifier"]) in downstream
+               and _route_key(row) in downstream
                for row in activity):
             return "route completed"
         return AWAITING_DOWNSTREAM
-    route_key = (latest["runtime_id"], latest["transfer_identifier"])
+    route_key = _route_key(latest)
     route_delivered = any(
-        (event["runtime_id"], event["transfer_identifier"]) == route_key
+        _route_key(event) == route_key
         and event["status"] in ("delivered", "completed")
         for event in events
     )
@@ -693,7 +703,7 @@ def _run_state(events, definition, definitions, activity, native_runtime_ids):
 def _event_summary(events, definitions_by_key, definitions, now, native_runtime_ids):
     latest = events[-1]
     definition = definitions_by_key.get(
-        (latest["runtime_id"], latest["transfer_identifier"])
+        _route_key(latest)
     )
     activity = [row for row in _attempt_activity(events, now) if row["is_current"]]
     state = _run_state(events, definition, definitions, activity, native_runtime_ids)
@@ -857,20 +867,14 @@ def query_run_summaries(
         ]
 
     definitions_by_key = {
-        (definition["runtime_id"], definition["transfer_identifier"]): definition
+        _route_key(definition): definition
         for definition in definitions
     }
-    observed_definition_keys = set(
-        (event["runtime_id"], event["transfer_identifier"]) for event in events
-    )
+    observed_definition_keys = {_route_key(event) for event in events}
     grouped = {}
     for event in events:
         if event["run_id"] is None:
-            group_key = (
-                "route",
-                event["runtime_id"],
-                event["transfer_identifier"],
-            )
+            group_key = ("route", *_route_key(event))
         else:
             group_key = ("run", event["run_id"])
         grouped.setdefault(group_key, []).append(event)
@@ -882,11 +886,7 @@ def query_run_summaries(
     summaries.extend(
         _never_observed_summary(definition)
         for definition in definitions
-        if (
-            definition["runtime_id"],
-            definition["transfer_identifier"],
-        )
-        not in observed_definition_keys
+        if _route_key(definition) not in observed_definition_keys
     )
     summaries = [
         summary

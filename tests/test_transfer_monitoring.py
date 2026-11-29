@@ -3,6 +3,7 @@
 """Integration tests for database-backed Transfer Event monitoring."""
 
 import csv
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -941,6 +942,28 @@ def test_dashboard_admin_controls_notifications_and_issue_acknowledgements(tmp_p
     assert "No failed runs or stale attempts in this view." in report
     assert "failure" in report
     assert failed.event_id in application.respond(f"/api/runs/{failed.run_id}")[2]
+
+
+def test_shared_database_keeps_definitions_and_admin_scope_per_system(tmp_path):
+    url = f"sqlite:///{tmp_path / 'shared.sqlite'}"
+    route = TransferDefinition(identifier="shared-name", system="alpha", runtime_id="prod",
+                               user="operator", source="/source-a", destination="/dest-a")
+    sync_transfer_definitions(url, [route], scope_runtime_ids=["prod"], scope_system="alpha")
+    other = replace(route, system="beta", flow_group="only-beta", source="/source-b", destination="/dest-b")
+    sync_transfer_definitions(url, [other], scope_runtime_ids=["prod"], scope_system="beta")
+    sync_transfer_definitions(url, [route], scope_runtime_ids=["prod"], scope_system="alpha")
+    assert {(row["system"], row["source_path"]) for row in query_run_summaries(url)} == {
+        ("alpha", "/source-a"), ("beta", "/source-b"),
+    }
+    token_file = tmp_path / "token"
+    token_file.write_text("a" * 32)
+    token_file.chmod(0o600)
+    report = MonitoringApplication(url, tmp_path, ("prod",), token_file, "alpha")
+    assert "source-b" in report.respond("/")[2]
+    assert report.operate("Bearer " + "a" * 32, json.dumps(
+        dict(scope="routes", action="drain", target="only-beta")))[0] == 400
+    assert report.operate("Bearer " + "a" * 32, json.dumps(
+        dict(scope="routes", action="drain", target="shared-name")))[0] == 200
 
 
 def test_monitoring_report_hides_directoryless_errors_until_toggled(tmp_path):
