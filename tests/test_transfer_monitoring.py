@@ -1597,7 +1597,8 @@ def test_completed_handoff_stays_out_of_active_attempts_until_downstream_observe
     assert waiting['run_age_seconds'] >= 65
     assert all(a['ended_at_utc'] for a in waiting['activity'])
     html = app.respond('/')[2]
-    current, history = html.split('<section id="history">')
+    current = html.split('<section id="current">', 1)[1].split('</section>', 1)[0]
+    history = html.split('<section id="history">', 1)[1]
     assert 'panel_A' not in current and 'No current attempts reported' in current
     assert '<th>Run age</th>' in history and 'route complete · awaiting downstream observation' in history
     assert 'in progress (cleanup)' not in history
@@ -1616,3 +1617,75 @@ def test_completed_handoff_stays_out_of_active_attempts_until_downstream_observe
     record('archive', downstream, 'completed', 'cleanup', -10)
     assert summary()['state'] == 'completed' and summary()['run_age_seconds'] is None
     assert 'No current attempts reported' in app.respond('/')[2]
+
+
+def test_route_map_uses_configured_hosts_stage_arrivals_and_filtered_run_details(tmp_path):
+    url = f"sqlite:///{tmp_path / 'map.sqlite'}"
+    pull = TransferDefinition(identifier="pull", system="controller", runtime_id="prod", user="operator",
+                              source="sftp://instrument@instrument.example/ready", destination="/handoff")
+    push = replace(pull, identifier="push", source="/handoff",
+                   destination="sftp://operator@recipient.example/outgoing", is_end_point=True)
+    remote = replace(pull, identifier="remote", system="analysis", source="/incoming", destination="/archive")
+    sync_transfer_definitions(url, [pull, push, remote])
+    token = tmp_path / "token"
+    token.write_text("a" * 32)
+    token.chmod(0o600)
+    app = MonitoringApplication(url, tmp_path, ("prod",), token, "controller", map_hosts=[
+        dict(label="Sequencers", kind="sequencer", aliases=["instrument.example"]),
+        dict(label="Calc", kind="server", aliases=["controller"]),
+        dict(label="uGerm", kind="server", aliases=["analysis"]),
+        dict(label="SSI Compute", kind="server", aliases=["recipient.example"]),
+    ])
+    current = datetime.now(timezone.utc).replace(microsecond=0)
+    flight_id = str(uuid.uuid4())
+
+    def event(route, run_id, name, status, phase, age, tag, extra=None):
+        return create_transfer_event(
+            route.identifier, route.system, route.runtime_id, "operator", status, phase,
+            event_time_utc=(current - age).isoformat().replace("+00:00", "Z"),
+            run_id=run_id, run_name=name, attempt_id=str(uuid.uuid4()),
+            source_path=route.source, destination_path=route.destination, tags=tag,
+            message=json.dumps(extra) if extra else None,
+        )
+
+    records = [
+        event(pull, flight_id, "panel-flight", "delivered", "promotion", timedelta(minutes=2), "priority"),
+        event(push, flight_id, "panel-flight", "started", "transfer", timedelta(seconds=6), "priority", {
+            "request_id": "b" * 64, "progress": {"bytes_done": 25, "bytes_total": 100},
+        }),
+        event(push, str(uuid.uuid4()), "recent-panel", "completed", "cleanup", timedelta(hours=47), "archive"),
+        event(push, str(uuid.uuid4()), "older-panel", "completed", "cleanup", timedelta(hours=49), "archive"),
+    ]
+    spool = tmp_path / "map-events.tsv"
+    spool.write_text(EVENT_HEADER + "\n" + "\n".join(map(event_to_tsv_row, records)) + "\n")
+    ingest_event_spool(url, spool)
+    scheduler = tmp_path / "scheduler"
+    scheduler.mkdir()
+    stamp = current.isoformat().replace("+00:00", "Z")
+    (scheduler / "status.json").write_text(json.dumps(dict(
+        schema_version=1, runtime_id="prod", observed_at_utc=stamp, enabled=True, dispatcher_pid=7,
+        max_concurrent_transfers=2, discovery_interval_seconds=120, routes=[
+            dict(transfer_identifier="pull", state="running", last_scanned_at_utc=None,
+                 next_due_at_utc=stamp, started_at_utc=stamp, worker_pid=8),
+        ],
+    )))
+    page = app.respond("/")[2]
+    diagram, recent = page.split('<section id="recent">', 1)
+    for lane in ("Sequencers", "Calc", "uGerm", "SSI Compute"):
+        assert f"{lane}</div>" in diagram
+    assert 'class="map-edge reversed"' not in diagram
+    assert 'aria-description="Scanning"' in diagram
+    assert 'aria-label="25.0% transferred"' in diagram
+    assert 'data-control-scope="routes"' not in diagram
+    assert 'panel-flight</a> <time' in diagram
+    recent = recent.split("</section>", 1)[0]
+    assert "recent-panel" in recent and "older-panel" not in recent
+    assert "panel-flight" not in recent and "Completed at (UTC)" in recent
+    filtered = app.respond("/", "tag=archive")[2].split('<section id="recent">', 1)[0]
+    assert 'value="archive" selected' in filtered and 'value="priority"' in filtered
+    assert 'class="map-row transferring"' in filtered
+    assert "panel-flight" not in filtered
+    admin = app.respond("/admin")[2]
+    assert f'data-control-scope="requests" data-control-target="{"b" * 64}"' in admin
+    assert 'data-control-scope="routes" data-control-target="push"' in admin
+    assert 'data-control-scope="routes" data-control-target="remote"' not in admin

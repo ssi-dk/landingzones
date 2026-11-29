@@ -1,123 +1,12 @@
-"""Route diagram and authenticated operator actions for the monitoring report."""
-from collections import defaultdict
+"""Authenticated operator actions for the monitoring report."""
 from datetime import datetime
 from html import escape
 import hmac
 import os
 import re
 import stat
-from urllib.parse import urlsplit
 
 from .execution.storage import StateStore
-
-
-def _route_label(path):
-    endpoint = urlsplit(path)
-    segments = (endpoint.path if endpoint.scheme else path).strip('/').split('/')
-    short = '/'.join(segments[-2:]) or '/'
-    return f'{endpoint.hostname} · {short}' if endpoint.hostname else short
-
-
-def route_diagram(definitions, runs, scheduler, controls, local_runtime_ids=(), local_system=None):
-    if not definitions:
-        return ''
-    statuses = {row['transfer_identifier']: row for row in (scheduler or {}).get('routes', [])}
-    active = defaultdict(list)
-    for run in runs:
-        for attempt in run['activity']:
-            if attempt['ended_at_utc'] is None and attempt['observation'] != 'stale':
-                active[attempt['runtime_id'], attempt['system'], attempt['transfer_identifier']].append(
-                    run['run_name'] or run['directory'] or run['run_id'])
-    systems = defaultdict(list)
-    for route in definitions:
-        if route['source_path'] and route['destination_path']:
-            systems[route['system'], route['runtime_id']].append(route)
-    sections = []
-    def owns(key):
-        return key[1] in local_runtime_ids and (local_system is None or key[0] == local_system)
-
-    selected_system = next((key for key in sorted(systems) if owns(key)), min(systems, default=None))
-    for section, ((system, runtime), routes) in enumerate(sorted(systems.items())):
-        nodes = sorted({route[key] for route in routes for key in ('source_path', 'destination_path')})
-        incoming = {route['destination_path'] for route in routes}
-        ranks = dict.fromkeys(set(nodes) - incoming, 0)
-        # Longest reachable path through the queue layers. Bound cyclic routes to the same view.
-        for _ in range(5):
-            for route in routes:
-                source = route['source_path']
-                target = route['destination_path']
-                if source in ranks and target not in ranks:
-                    ranks[target] = min(ranks[source] + 1, 5)
-        columns = defaultdict(list)
-        for node in nodes:
-            columns[ranks.get(node, 0)].append(node)
-        height = min(500, max(155, max(map(len, columns.values())) * 23 + 30))
-        width = 1150
-        positions = {}
-        for i, rank in enumerate(sorted(columns)):
-            column = columns[rank]
-            for j, node in enumerate(column):
-                positions[node] = (100 + i * 935 / max(1, len(columns) - 1),
-                                   18 + (j + .5) * (height - 36) / len(column))
-        lines = []
-        scanning = set()
-        for route in routes:
-            identifier = route['transfer_identifier']
-            path = route['source_path']
-            x1, y1 = positions[path]
-            x2, y2 = positions[route['destination_path']]
-            local = owns((system, runtime))
-            report = statuses.get(identifier, {}) if local and scheduler and scheduler.get('runtime_id') == runtime else {}
-            names = active[runtime, system, identifier]
-            state = controls['routes'].get(route['flow_group']) if local else None
-            if state:
-                state = state.title()
-            elif not route['enabled']:
-                state = 'Disabled'
-            elif names:
-                state = 'Transferring'
-            else:
-                state = report.get('state_label', 'Configured')
-            if state == 'Scanning':
-                scanning.add(path)
-            bend = (x1 + x2) / 2 if abs(x1 - x2) > 30 else x1 + 94
-            tip = f"{identifier} · {state}\n{path} → {route['destination_path']}"
-            if report:
-                tip += f"\nLast scan: {report.get('last_scanned_at_utc') or '—'}"
-                tip += f"\nNext scan: {report.get('next_due_at_utc') or '—'}"
-            if names:
-                tip += '\n' + ', '.join(names)
-            selected = escape(route['flow_group'] or identifier)
-            editable = ' data-route="' + selected + '"' if local and route['enabled'] else ''
-            if abs(x1 - x2) > 190:
-                direction = 1 if x2 > x1 else -1
-                x1 += direction * 89
-                x2 -= direction * 89
-            lines.append(
-                f'<g class="route-link {escape(state.lower())}"{editable}><title>{escape(tip)}</title>'
-                f'<path marker-end="url(#route-end-{section})" d="M{x1:.1f},{y1:.1f} C{bend:.1f},{y1:.1f} {bend:.1f},{y2:.1f} {x2:.1f},{y2:.1f}"/>'
-                f'<circle cx="{bend:.1f}" cy="{(y1+y2)/2:.1f}" r="3"/></g>')
-        for path, (x, y) in positions.items():
-            label = _route_label(path)
-            related = [route['flow_group'] or route['transfer_identifier'] for route in routes
-                       if route['source_path'] == path and route['enabled']]
-            group = ' data-routes="' + escape(','.join(related)) + '"' if related and owns((system, runtime)) else ''
-            kind = 'scanning' if path in scanning else ''
-            lines.append(
-                f'<g class="folder-node {kind}" transform="translate({x:.1f} {y:.1f})"{group}>'
-                f'<title>{escape(path)}{" · Scanning" if kind else ""}</title>'
-                '<rect x="-89" y="-8" width="178" height="16" rx="4"/>'
-                f'<text text-anchor="middle" y="3">{escape(label if len(label) <= 28 else "…" + label[-27:])}</text></g>')
-        opened = ' open' if (system, runtime) == selected_system else ''
-        sections.append(
-            f'<details class="route-system" name="system-routes"{opened}><summary>{escape(system)} <small>{escape(runtime)}</small></summary>'
-            f'<svg role="img" aria-label="Route and folder diagram for {escape(system)}" viewBox="0 0 {width} {height}">'
-            f'<defs><marker id="route-end-{section}" orient="auto" markerWidth="5" markerHeight="5" refX="4" refY="2.5">'
-            '<path d="M0,0 L5,2.5 L0,5 Z" fill="#869f98"/></marker></defs>'
-            + ''.join(lines) + '</svg></details>')
-    return ('<section id="routes"><h2>Route map</h2><p class="muted">'
-            'Teal shows active transfers. Amber shows discovery. Hover over a folder or route for details.</p>'
-            + ''.join(sections) + '</section>') if sections else ''
 
 
 def matching_notifications(runs, watches):
@@ -251,35 +140,20 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   scope.addEventListener('change', selectScope);
   selectScope();
-  document.querySelectorAll('[data-route], [data-routes]').forEach(node => {
-    const select = () => {
-      const routes = (node.dataset.route || node.dataset.routes).split(',');
-      const match = routes.find(route => [...form.elements.routes.options].some(option => option.value === route));
-      if (!match) return;
-      scope.value = 'routes';
-      selectScope();
-      form.elements.routes.value = match;
-      form.elements.routes.focus();
-      if (routes.length > 1) output.textContent = 'This folder has multiple outbound routes. Select the intended route.';
-    };
-    node.setAttribute('tabindex', '0');
-    node.setAttribute('role', 'button');
-    node.addEventListener('click', select);
-    node.addEventListener('keydown', event => {
-      if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        select();
-      }
-    });
-  });
-  document.querySelectorAll('[data-watch], [data-issue]').forEach(button => {
-    button.addEventListener('click', () => {
-      scope.value = button.dataset.watch ? 'watches' : 'acknowledged';
-      selectScope();
-      form.elements[scope.value].value = button.dataset.watch || button.dataset.issue;
-      form.scrollIntoView({block: 'center'});
-      document.getElementById('operator-token').focus({preventScroll: true});
-    });
+  document.addEventListener('click', event => {
+    const button = event.target.closest('[data-control-scope], [data-watch], [data-issue]');
+    if (!button) return;
+    const targetScope = button.dataset.controlScope || (button.dataset.watch ? 'watches' : 'acknowledged');
+    const target = button.dataset.controlTarget || button.dataset.watch || button.dataset.issue;
+    const field = form.elements[targetScope];
+    if (field instanceof HTMLSelectElement && ![...field.options].some(option => option.value === target)) return;
+    scope.value = targetScope;
+    selectScope();
+    field.value = target;
+    output.textContent = '';
+    form.scrollIntoView({block: 'center'});
+    const token = document.getElementById('operator-token');
+    (token.value ? command : token).focus({preventScroll: true});
   });
   form.addEventListener('submit', async event => {
     event.preventDefault();

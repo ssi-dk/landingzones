@@ -352,6 +352,32 @@ class Config:
         return (Path(origin).resolve().parent if origin else Path.cwd()) / configured
 
     @property
+    def monitoring_map_hosts(self):
+        """Optional display groups for local systems and remote endpoint aliases."""
+        groups = self._yaml_config.get('monitoring_map_hosts', [])
+        if not isinstance(groups, list):
+            raise ValueError('monitoring_map_hosts must be a list')
+        labels, aliases = set(), set()
+        for group in groups:
+            if not isinstance(group, dict) or set(group) != {'label', 'kind', 'aliases'}:
+                raise ValueError('Each monitoring map host needs a label, kind and aliases')
+            label, kind, names = group['label'], group['kind'], group['aliases']
+            if not isinstance(label, str) or not label.strip() or label in labels:
+                raise ValueError('Monitoring map host labels must be nonempty and unique')
+            if kind not in ('server', 'sequencer'):
+                raise ValueError('Monitoring map host kind must be server or sequencer')
+            if not isinstance(names, list) or not names or any(
+                not isinstance(name, str) or not name.strip() for name in names
+            ):
+                raise ValueError('Monitoring map hosts need at least one nonempty alias')
+            normalized = {name.casefold().rstrip('.') for name in names}
+            if aliases.intersection(normalized):
+                raise ValueError('Monitoring map host aliases cannot belong to multiple groups')
+            labels.add(label)
+            aliases.update(normalized)
+        return groups
+
+    @property
     def monitoring_execution_system(self):
         if self._yaml_config.get('execution_schema_version') != 1:
             return None

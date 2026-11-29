@@ -14,9 +14,12 @@ from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
 from landingzones.scheduler_status import read_scheduler_status
 from landingzones.monitoring import AWAITING_DOWNSTREAM, _message_fields, ingest_event_spool, query_route_definitions, query_run_detail, query_run_summaries
 from landingzones.operator_dashboard import (
-    NOTIFICATION_SCRIPT, admin_controls, admin_token, apply_action, auth_matches, matching_notifications, route_diagram,
+    NOTIFICATION_SCRIPT, admin_controls, admin_token, apply_action, auth_matches, matching_notifications,
 )
 from landingzones.operator_state import OperatorState
+from landingzones.route_map import recent_completions, route_map
+from landingzones.route_map_style import MAP_CSS
+from landingzones.transfer_definitions import normalize_tags
 
 
 FILTER_ARGUMENTS = {
@@ -104,28 +107,10 @@ header { background:#163b39; color:#f3faf5; }
 .topbar { min-height:50px; display:flex; align-items:center; justify-content:space-between; gap:1rem; }
 .brand { color:inherit; font-weight:740; text-decoration:none; letter-spacing:.015em; }
 .topbar nav { display:flex; gap:1.1rem; } .topbar nav a { color:#e9f5ee; font-size:.87rem; }
-.route-system { margin-top:.7rem; border:1px solid var(--line); border-radius:8px; background:var(--panel); overflow:hidden; }
-.route-system summary { padding:.55rem .8rem; cursor:pointer; font-weight:650; }
-.route-system summary small { display:inline; margin-left:.6rem; }
-.route-system svg { display:block; width:100%; max-height:56vh; }
-.route-link path { fill:none; stroke:#acbfbb; stroke-width:1.35; }
-.route-link circle { fill:#9aafaa; }
-.route-link.transferring path { stroke:#008773; stroke-width:2.8; stroke-dasharray:5 3; animation:move-route 1.2s linear infinite; }
-.route-link.transferring circle { fill:#008773; }
-.route-link.scanning path,.route-link.queued path { stroke:#b07a21; stroke-dasharray:2 3; }
-.route-link.disabled { opacity:.42; }
-.route-link:hover path,.route-link:focus path { stroke-width:3.5; }
-.folder-node rect { fill:#f2f8f4; stroke:#b5c9c1; }
-.folder-node.scanning rect { fill:#fff1d7; stroke:#a97723; }
-.folder-node text { fill:#233d38; font-size:10px; }
-.folder-node[role=button],.route-link[role=button] { cursor:pointer; }
-.folder-node:focus rect { stroke:#086956; stroke-width:2; }
 #operator label { display:grid; gap:.25rem; } #operator output { color:var(--teal); }
 #operator [hidden] { display:none; }
-@keyframes move-route { to { stroke-dashoffset:-16; } }
-@media (prefers-reduced-motion: reduce) { .route-link.transferring path { animation:none; } }
 main { padding-bottom:3rem; }
-.page-heading { display:flex; align-items:end; justify-content:space-between; gap:1rem; margin:2rem 0 1.4rem; }
+.page-heading { display:flex; align-items:end; justify-content:space-between; gap:1rem; margin:1.35rem 0 .65rem; }
 h1,h2,h3,p { margin:0; } h1 { font-size:clamp(1.7rem,3vw,2.65rem); letter-spacing:-.045em; line-height:1.1; overflow-wrap:anywhere; }
 h2 { font-size:1.3rem; letter-spacing:-.025em; margin:1.65rem 0 .7rem; } h3 { font-size:1rem; overflow-wrap:anywhere; }
 .stamp,.observation,.muted,small { color:var(--sub); } .stamp { font-size:.8rem; text-align:right; }
@@ -135,7 +120,8 @@ h2 { font-size:1.3rem; letter-spacing:-.025em; margin:1.65rem 0 .7rem; } h3 { fo
 .metric span,.eyelabel { color:var(--sub); font-size:.78rem; font-weight:600; }
 .metric strong { font-variant-numeric:tabular-nums; display:block; font-size:1.7rem; letter-spacing:-.04em; }
 .toolbar { display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; margin:1rem 0; }
-input,button { font:inherit; border-radius:5px; border:1px solid #9aaca8; padding:.36rem .65rem; }
+input,button,select { font:inherit; border-radius:5px; border:1px solid #9aaca8; padding:.36rem .65rem; }
+select { background:#fff; color:var(--ink); }
 input { background:white; width:min(26rem,100%); } button { background:#eaf0ec; cursor:pointer; color:var(--ink); }
 .run-list { display:grid; gap:.6rem; }
 .run { background:var(--panel); border:1px solid var(--line); border-left:4px solid #3f8974; border-radius:6px;
@@ -164,7 +150,7 @@ td { overflow-wrap:anywhere; } td progress { min-width:5rem; }
 def _page(title, content, queried_at_utc=None, discovery=False, admin=False, admin_available=False):
     stamp = escape(queried_at_utc or _queried_at_utc())
     overview = title == "Landing Zones Transfer Runs"
-    nav = ('<nav aria-label="Run views"><a href="#current">Current runs</a>'
+    nav = ('<nav aria-label="Run views"><a href="#routes">Map</a><a href="#current">Current runs</a>'
            '<a href="#attention">Needs attention</a><a href="#history">History</a></nav>'
            if overview else '<nav><a href="/">All runs</a></nav>')
     if overview and discovery:
@@ -178,7 +164,7 @@ def _page(title, content, queried_at_utc=None, discovery=False, admin=False, adm
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 {refresh_meta}
-<title>{escape(title)}</title><style>{REPORT_CSS}</style></head><body>
+<title>{escape(title)}</title><style>{REPORT_CSS}{MAP_CSS}</style></head><body>
 <header><div class="topbar"><a class="brand" href="/">Landing Zones</a>{nav}</div></header>
 <main><div class="page-heading"><h1>{heading}</h1><p class="stamp">Last queried: {stamp}<br>
 {refresh_text}</p></div>{content}</main></body></html>"""
@@ -307,17 +293,21 @@ def _run_card(name, item, now):
             f'<small>{escape(item["system"])}</small></div></article>')
 
 
-def _search_form(query_string, admin=False):
+def _search_form(query_string, tags, admin=False):
     pairs = parse_qsl(query_string, keep_blank_values=False)
     current = dict(pairs).get('q', '')
+    current_tags = set(normalize_tags([v for k, v in pairs if k == 'tag']))
+    options = ''.join(f'<option value="{escape(tag)}"{' selected' if tag in current_tags else ''}>{escape(tag)}</option>'
+                      for tag in sorted(set(tags) | current_tags))
     keep = ''.join(f'<input type="hidden" name="{escape(k)}" value="{escape(v)}">'
-                   for k, v in pairs if k != 'q')
+                   for k, v in pairs if k not in ('q', 'tag'))
     path = '/admin' if admin else '/'
-    clear_url = path + '?' + urlencode([(k, v) for k, v in pairs if k != 'q'])
-    clear = f'<a href="{escape(clear_url)}">Clear search</a>' if current else ''
+    clear_url = path + '?' + urlencode([(k, v) for k, v in pairs if k not in ('q', 'tag')])
+    clear = f'<a href="{escape(clear_url)}">Clear filters</a>' if current or current_tags else ''
     return (f'<form class="toolbar" action="{path}" method="get">{keep}<label for="run-search">Find a run</label>'
             f'<input id="run-search" name="q" type="search" placeholder="Package, route or host" '
-            f'value="{escape(current)}"><button>Search</button>{clear}</form>')
+            f'value="{escape(current)}"><label for="run-tag">Tag</label><select id="run-tag" name="tag">'
+            f'<option value="">All tags</option>{options}</select><button>Filter</button>{clear}</form>')
 
 
 def _scheduler_section(status):
@@ -367,16 +357,24 @@ def _render_runs(
     routes=(),
     local_runtime_ids=(),
     local_system=None,
+    map_hosts=(),
 ):
     operator = operator or {'runtime': '', 'routes': {}, 'requests': {}, 'acknowledged': {}, 'watches': {}}
     now = datetime.fromisoformat((queried_at_utc or _queried_at_utc()).replace("Z", "+00:00"))
-    diagram = route_diagram(definitions, runs, scheduler, operator, local_runtime_ids, local_system)
+    all_runs = runs
+    tags = {tag for run in runs for tag in run["tags"]}
     notifications = matching_notifications(runs, operator['watches'])
     search = parse_qs(query_string).get('q', [''])[-1].strip().casefold()
+    wanted = set(normalize_tags(parse_qs(query_string).get('tag', [])))
+    if wanted:
+        runs = [run for run in runs if wanted.intersection(run['tags'])]
     if search:
         runs = [run for run in runs if any(search in (str(value or '').casefold()) for value in
                 [run['directory'], run['run_name'], run['system'], run['runtime_id'], run['transfer_identifier'],
                  *(item[key] for item in run['activity'] for key in ('transfer_identifier', 'system'))])]
+    visible_ids = {run['run_id'] for run in runs}
+    diagram = route_map(definitions, all_runs, visible_ids, scheduler, operator, local_runtime_ids,
+                        local_system, map_hosts, admin, _format_bytes, _format_age)
     hidden_runs = [run for run in runs if not (run["directory"] or run["run_name"])]
     visible_runs = runs if show_without_directory else [
         run for run in runs if run["directory"] or run["run_name"]
@@ -521,9 +519,10 @@ def _render_runs(
                    '<button type="button" id="desktop-notifications" hidden>Enable desktop notifications</button>'
                    + ('<ul class="alerts">' + items + '</ul>' if items else '<p class="empty">No watched completions.</p>')
                    + '</section>' + NOTIFICATION_SCRIPT)
-    administration = admin_controls(routes, runs, issues, operator, local_system) if admin else ''
+    administration = admin_controls(routes, all_runs, issues, operator, local_system) if admin else ''
     return _page(
-        "Landing Zones Transfer Runs", diagram + administration + _search_form(query_string, admin) + metrics + notices +
+        "Landing Zones Transfer Runs", _search_form(query_string, tags, admin) + diagram +
+        recent_completions(runs, now) + administration + metrics + notices +
         '<section id="current"><h2>Current runs</h2><div class="run-list">' +
         (current or '<p class="empty">No current attempts reported.</p>') + '</div></section>' +
         '<section id="attention"><h2>Needs attention</h2><div class="run-list">' +
@@ -576,11 +575,12 @@ class MonitoringApplication:
     """Request boundary that queries current database state for every call."""
 
     def __init__(self, database_url, scheduler_state_dir=None, scheduler_runtime_ids=(), admin_token_file=None,
-                 execution_system=None):
+                 execution_system=None, map_hosts=()):
         self.database_url = database_url
         self.scheduler_state_dir = scheduler_state_dir
         self.scheduler_runtime_ids = scheduler_runtime_ids
         self.execution_system = execution_system
+        self.map_hosts = map_hosts
         self.operator = OperatorState(scheduler_state_dir) if scheduler_state_dir is not None else None
         if admin_token_file and (not self.operator or len(scheduler_runtime_ids) != 1):
             raise ValueError('Admin mode requires exactly one local configured runtime')
@@ -682,13 +682,13 @@ class MonitoringApplication:
             )
         if path == "/" or (path == "/admin" and self.token):
             admin = path == '/admin'
+            filters = _query_filters(query_string)
             runs = query_run_summaries(
                 self.database_url,
                 native_runtime_ids=self.scheduler_runtime_ids,
-                **_query_filters(query_string)
+                **{key: values for key, values in filters.items() if key != 'tags'},
             )
             all_definitions = query_route_definitions(self.database_url)
-            filters = _query_filters(query_string)
             definitions = [route for route in all_definitions
                            if (not filters.get('systems') or route['system'] in filters['systems'])
                            and (not filters.get('runtime_ids') or route['runtime_id'] in filters['runtime_ids'])]
@@ -708,6 +708,7 @@ class MonitoringApplication:
                     routes=self._local_routes(all_definitions),
                     local_runtime_ids=self.scheduler_runtime_ids,
                     local_system=self.execution_system,
+                    map_hosts=self.map_hosts,
                 ),
             )
         return _json_response({"error": "Not found"}, status=404)
@@ -744,12 +745,12 @@ class SpoolIngestion:
 
 def serve_monitoring(database_url, host="127.0.0.1", port=8080,
                      spools=(), ingest_interval=60, scheduler_state_dir=None, scheduler_runtime_ids=(),
-                     admin_token_file=None, execution_system=None):
+                     admin_token_file=None, execution_system=None, map_hosts=()):
     """Serve live monitoring pages until interrupted."""
     ingestor = SpoolIngestion(database_url, spools, ingest_interval)
     ingestor.poll(startup=True)
     application = MonitoringApplication(database_url, scheduler_state_dir, scheduler_runtime_ids,
-                                        admin_token_file, execution_system)
+                                        admin_token_file, execution_system, map_hosts)
 
     class RequestHandler(BaseHTTPRequestHandler):
         def do_GET(self):

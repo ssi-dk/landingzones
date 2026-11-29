@@ -726,11 +726,21 @@ def _event_summary(events, definitions_by_key, definitions, now, native_runtime_
             0,
             int((now - min(age_candidates)).total_seconds()),
         )
+    deliveries = {}
+    for event in events:
+        if event["status"] not in ("delivered", "completed"):
+            continue
+        key = (*_route_key(event), event["destination_path"])
+        if key not in deliveries or event["status"] == "delivered":
+            runtime, system, identifier, destination = key
+            deliveries[key] = dict(runtime_id=runtime, system=system, transfer_identifier=identifier,
+                                   destination_path=destination, delivered_at_utc=event["event_time_utc"])
     tags_value = latest["tags"]
     if not tags_value and definition is not None:
         tags_value = definition["tags"]
     return {
         "activity": activity,
+        "deliveries": list(deliveries.values()),
         "run_id": latest["run_id"],
         "run_name": latest["run_name"],
         "runtime_id": latest["runtime_id"],
@@ -772,6 +782,7 @@ def _event_summary(events, definitions_by_key, definitions, now, native_runtime_
 def _never_observed_summary(definition):
     return {
         "activity": [],
+        "deliveries": [],
         "run_id": None,
         "run_name": None,
         "runtime_id": definition["runtime_id"],
