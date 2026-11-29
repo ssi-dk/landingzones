@@ -36,12 +36,13 @@ MAP_CSS = """
 .map-node > span:first-of-type { direction:rtl; text-align:left; unicode-bidi:plaintext; }
 .scan-dot { width:8px; height:8px; border:1.45px solid #ae771e; border-radius:50%; flex:none; }
 .scan-dot.scanning { background:#b47b24; }
-.map-edge { --route-color:#819891; position:absolute; top:36px; left:var(--left); width:var(--width); height:6px;
+.map-edge { --route-color:#6a847c; position:absolute; top:36px; left:var(--left); width:var(--width); height:6px;
  border-inline:1px solid var(--route-color); border-bottom:1px solid var(--route-color); pointer-events:none; }
-.map-edge::after { content:""; position:absolute; right:-4px; top:-2px; border:3px solid transparent;
- border-top:0; border-bottom:5px solid var(--route-color); }
-.map-edge.reversed::after { right:auto; left:-4px; }
+.map-edge::after { content:""; position:absolute; right:7px; bottom:-5px; width:9px; height:9px;
+ border-top:2px solid var(--route-color); border-right:2px solid var(--route-color); transform:rotate(45deg); }
+.map-edge.reversed::after { right:auto; left:7px; transform:rotate(-135deg); }
 .transferring .map-edge { --route-color:#168064; border-bottom-width:3px; }
+.transferring .map-edge::after { bottom:-6px; border-width:3px; }
 .scanning .map-edge { border-bottom:2px dashed var(--route-color); }
 .held .map-edge { --route-color:#b49a77; border-bottom-style:dotted; }
 .map-route-strip { grid-column:1/-1; grid-row:2; display:flex; gap:.4rem; align-items:center; flex-wrap:wrap;
@@ -58,7 +59,7 @@ MAP_CSS = """
 .map-key { display:flex; flex-wrap:wrap; gap:.85rem; padding:.55rem .8rem; color:var(--sub); font-size:.74rem;
  border-top:1px solid #e0e9e4; }
 .map-key span { display:flex; align-items:center; gap:.35rem; }
-.map-swatch { width:17px; border-bottom:1px solid #819891; }
+.map-swatch { width:17px; border-bottom:1px solid #6a847c; }
 .swatch-active { border-bottom:3px solid #168064; } .swatch-held { border-bottom:1px dotted #a47842; }
 .map-tooltip,#map-inspector { background:#fff; border:1px solid #b9cec6; color:var(--ink); padding:.75rem .9rem;
  border-radius:8px; box-shadow:0 6px 21px #213a3023; }

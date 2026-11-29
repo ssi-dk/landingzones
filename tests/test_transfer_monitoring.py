@@ -1625,8 +1625,10 @@ def test_route_map_uses_configured_hosts_stage_arrivals_and_filtered_run_details
                               source="sftp://instrument@instrument.example/ready", destination="/handoff")
     push = replace(pull, identifier="push", source="/handoff",
                    destination="sftp://operator@recipient.example/outgoing", is_end_point=True)
+    inbound = replace(push, identifier="return", source="sftp://operator@recipient.example/incoming",
+                      destination="/returned")
     remote = replace(pull, identifier="remote", system="analysis", source="/incoming", destination="/archive")
-    sync_transfer_definitions(url, [pull, push, remote])
+    sync_transfer_definitions(url, [pull, push, inbound, remote])
     token = tmp_path / "token"
     token.write_text("a" * 32)
     token.chmod(0o600)
@@ -1673,7 +1675,10 @@ def test_route_map_uses_configured_hosts_stage_arrivals_and_filtered_run_details
     diagram, recent = page.split('<section id="recent">', 1)
     for lane in ("Sequencers", "Calc", "uGerm", "SSI Compute"):
         assert f"{lane}</div>" in diagram
-    assert 'class="map-edge reversed"' not in diagram
+    forward = diagram.split('data-route-search="push ', 1)[1].split('aria-controls=', 1)[0]
+    returning = diagram.split('data-route-search="return ', 1)[1].split('aria-controls=', 1)[0]
+    assert 'class="map-edge"' in forward
+    assert 'class="map-edge reversed"' in returning
     assert 'aria-description="Scanning"' in diagram
     assert 'aria-label="25.0% transferred"' in diagram
     assert 'data-control-scope="routes"' not in diagram
