@@ -1671,6 +1671,7 @@ packages:
   - pandas>=1.0.0 ; extra == 'dev'
   - pytest-cov>=4.0.0 ; extra == 'dev'
   - pytest>=7.0.0 ; extra == 'dev'
+  - psycopg[binary]>=3,<4 ; extra == 'monitoring-postgres'
   - pandas>=1.0.0 ; extra == 'report'
   - paramiko>=3,<4 ; extra == 'sftp'
   - pandas>=1.0.0 ; extra == 'test'
