@@ -12,7 +12,10 @@ from datetime import datetime, timezone
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
 
 from landingzones.scheduler_status import read_scheduler_status
-from landingzones.monitoring import AWAITING_DOWNSTREAM, _message_fields, ingest_event_spool, query_route_definitions, query_run_detail, query_run_summaries
+from landingzones.monitoring import (
+    AWAITING_DOWNSTREAM, _is_source_rescan, _message_fields, _route_key, ingest_event_spool,
+    query_route_definitions, query_run_detail, query_run_summaries, rescanned_attempts,
+)
 from landingzones.operator_dashboard import (
     NOTIFICATION_SCRIPT, admin_controls, admin_token, apply_action, auth_matches, matching_notifications,
 )
@@ -423,8 +426,24 @@ def _render_runs(
                         stale.append((run_name, item))
                 else:
                     active.append((run_name, item))
+        history_warning = 'Warning · Changed source rescanned' if run.get('source_rescan_warning') else ''
         if "failed" in run["state"] and run.get('issue_id'):
             issues[run['issue_id']] = f"{run['run_name'] or run['directory']} · {run['transfer_identifier']}"
+        if admin and 'failed' in run['state']:
+            for attempt in activity:
+                request_id = attempt['request_id']
+                if (not request_id or not attempt.get('source_changed')
+                        or (attempt.get('flow_group') or attempt['transfer_identifier']) not in routes
+                        or attempt['runtime_id'] not in local_runtime_ids
+                        or (local_system is not None and attempt['system'] != local_system)):
+                    continue
+                directory_value += (f' <button type="button" data-control-scope="requests" '
+                                    f'data-control-target="{escape(request_id)}" data-control-action="rescan">'
+                                    'Rescan and retry</button>')
+                queued = operator.get('rescans', {}).get(request_id, {})
+                if queued.get('attempt_id') == attempt['attempt_id']:
+                    message = queued.get('error') or 'Rescan queued'
+                    directory_value += f'<small>{escape(message)}</small>'
         if "failed" in run["state"] and run.get('issue_id') not in operator['acknowledged']:
             if admin and run.get('issue_id'):
                 directory_value += f' <button type="button" data-issue="{escape(run["issue_id"])}">Acknowledge</button>'
@@ -457,7 +476,7 @@ def _render_runs(
                     if run["attempt_count"] is not None
                     else "unknown"
                 ),
-                escape(failure),
+                escape(' · '.join(filter(None, (failure, history_warning)))),
                 _payload_cell(payload) if payload else "—",
                 ' '.join(f'<button type="button" data-watch="tag:{escape(tag)}">{escape(tag)}</button>'
                          for tag in run['tags']) if admin else escape(', '.join(run['tags'])),
@@ -469,7 +488,7 @@ def _render_runs(
     table = (
         "<table><thead><tr><th>Directory</th><th>Runtime ID</th><th>System</th>"
         "<th>Execution user</th><th>Route</th><th>Enabled</th><th>Progress / step</th>"
-        "<th>Last event</th><th>Completed at (UTC)</th><th>Run age</th><th>Attempts</th><th>Latest failure</th><th>Last payload</th><th>Tags</th><th>Destination</th>"
+        "<th>Last event</th><th>Completed at (UTC)</th><th>Run age</th><th>Attempts</th><th>Latest diagnostic</th><th>Last payload</th><th>Tags</th><th>Destination</th>"
         "</tr></thead><tbody>{0}</tbody></table>"
     ).format("".join(rows))
     if show_without_directory:
@@ -535,6 +554,7 @@ def _render_runs(
 
 def _render_detail(detail, queried_at_utc=None):
     rows = []
+    resolved = rescanned_attempts(detail['timeline'])
     for event in detail["timeline"]:
         fields = _message_fields(event)
         if event["status"] == "started" and (fields.get("heartbeat") is True
@@ -546,12 +566,17 @@ def _render_detail(detail, queried_at_utc=None):
         message = fields.get("detail", event["message"])
         if isinstance(message, str) and message:
             diagnostic = "{0} {1}".format(diagnostic, message).strip()
+        status = event['status']
+        if _is_source_rescan(event, fields):
+            status = 'warning'
+        elif status == 'failed' and (*_route_key(event), event['attempt_id']) in resolved:
+            status = 'warning (originally failed)'
         rows.append(
             "<tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td>"
             "<td>{4}</td><td>{5}</td></tr>".format(
                 escape(event["event_time_utc"]),
                 escape(event["transfer_identifier"]),
-                escape(event["status"]),
+                escape(status),
                 escape(event["phase"]),
                 escape(event["attempt_id"] or ""),
                 escape(diagnostic),

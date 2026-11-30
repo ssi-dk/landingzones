@@ -20,6 +20,9 @@ from landingzones.execution import adapters, source as source_module
 from landingzones.execution.package import ARCHIVED_LABEL, HOLD_MARKER, LABEL, admit
 from landingzones.execution.storage import TransferBusy
 from landingzones.execution.storage import StateStore
+from landingzones.monitoring import ingest_event_spool, query_run_detail, query_run_summaries, sync_transfer_definitions
+from landingzones.monitoring_service import MonitoringApplication
+from landingzones.transfer_definitions import TransferDefinition
 
 
 @pytest.fixture
@@ -57,6 +60,87 @@ def setup(tmp_path):
 
 def step(state):
     return state['deliveries'][0]['steps'][0]
+
+
+@pytest.mark.parametrize('during_transfer', [False, True])
+def test_admin_rescans_changed_source_and_preserves_warning_history(setup, monkeypatch, during_transfer):
+    root, payload, rows, write, config, request = setup
+    rows[0]['operation'] = 'move'
+    write()
+    executor = Executor(config)
+    copy_payload = LocalAdapter.copy
+    inspect = source_module.Source.inspect
+
+    def update_payload():
+        (payload / 'empty.txt').unlink()
+        (payload / 'new.txt').write_text('finished data')
+
+    def change_source(transport, source, target, accepted):
+        copy_payload(transport, source, target, accepted)
+        update_payload()
+
+    def admit_before_change(source, name):
+        contents = inspect(source, name)
+        if (payload / 'empty.txt').exists():
+            update_payload()
+        return contents
+
+    with monkeypatch.context() as patch:
+        if during_transfer:
+            patch.setattr(LocalAdapter, 'copy', change_source)
+        else:
+            patch.setattr(source_module.Source, 'inspect', admit_before_change)
+        failed = executor.submit(request)
+    original = step(failed)['attempts'][-1]
+    assert original['error'] == ('Source changed during transfer' if during_transfer else 'Source changed since acceptance')
+    assert failed['status'] == 'blocked'
+
+    database = f'sqlite:///{root / "monitor.sqlite"}'
+    sync_transfer_definitions(database, [TransferDefinition(
+        identifier='a', system=rows[0]['system'], runtime_id='test', user=rows[0]['users'],
+        source=rows[0]['source'], destination=rows[0]['destination'], is_end_point=True,
+    )])
+    spool = root / 'events.tsv'
+    ingest_event_spool(database, spool)
+    token = root / 'token'
+    token.write_text('a' * 32)
+    token.chmod(0o600)
+    app = MonitoringApplication(database, root / 'state', ('test',), token, rows[0]['system'])
+    action = json.dumps({'scope': 'requests', 'target': failed['request_id'], 'action': 'rescan'})
+    assert 'Rescan and retry' in app.respond('/admin')[2]
+    assert 'data-control-action="rescan"' not in app.respond('/')[2]
+    assert app.operate('', action)[0] == 401
+    assert app.operate('Bearer ' + 'a' * 32, action)[0] == 200
+
+    (payload / HOLD_MARKER).touch()
+    assert executor.discover('a')['status'] == 'blocked'
+    assert 'Package is held' in app.respond('/admin')[2]
+    (payload / HOLD_MARKER).unlink()
+    (root / 'a' / payload.name).mkdir()
+    assert executor.discover('a')['status'] == 'blocked'
+    assert 'Destination conflict' in app.respond('/admin')[2]
+    (root / 'a' / payload.name).rmdir()
+    executor.operator.change('routes', 'a', 'drain')
+    assert executor.discover('a')['held'] and payload.exists()
+    executor.operator.change('routes', 'a', 'resume')
+
+    result, = executor.discover('a')['results']
+    assert result['status'] == 'completed' and not payload.exists()
+    assert result['run_id'] == failed['run_id'] and result['request_id'] == failed['request_id']
+    assert result['payload_version'] != failed['payload_version']
+    assert (root / 'a/run-123/new.txt').read_text() == 'finished data'
+    assert not (root / 'a/run-123/empty.txt').exists()
+    assert app.operate('Bearer ' + 'a' * 32, action)[0] == 400
+    ingest_event_spool(database, spool)
+    detail = query_run_detail(database, result['run_id'])
+    assert any(item['attempt_id'] == original['attempt_id'] and item['status'] == 'failed'
+               for item in detail['timeline'])
+    warning, = [item for item in detail['attempts'] if item['attempt_id'] == original['attempt_id']]
+    assert warning['status'] == 'warning'
+    summary, = query_run_summaries(database)
+    assert summary['state'] == 'completed' and summary['source_rescan_warning']
+    assert not summary['issue_id']
+    assert 'warning (originally failed)' in app.respond('/runs/' + result['run_id'])[2]
 
 
 def test_copy_receipt_retains_source_and_deduplicates_other_callers(setup):

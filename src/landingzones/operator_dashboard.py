@@ -7,6 +7,7 @@ import re
 import stat
 
 from .execution.storage import StateStore
+from .operator_state import rescan_attempt
 
 
 def matching_notifications(runs, watches):
@@ -56,7 +57,7 @@ def apply_action(operator, routes, scopes, payload):
     allowed = {
         'runtime': ('drain', 'pause', 'resume'),
         'routes': ('drain', 'pause', 'cancel', 'resume'),
-        'requests': ('pause', 'cancel', 'resume'),
+        'requests': ('pause', 'cancel', 'resume', 'rescan'),
         'acknowledged': ('acknowledge', 'unacknowledge'),
         'watches': ('watch', 'unwatch'),
     }
@@ -74,6 +75,11 @@ def apply_action(operator, routes, scopes, payload):
         request = StateStore(operator.path.parent.parent).read(target)
         if request['deliveries'][0]['flow_group'] not in routes or request.get('status') == 'completed':
             raise ValueError('Request is complete or does not belong to this runtime')
+        if action == 'rescan':
+            attempt = rescan_attempt(request)
+            if not attempt:
+                raise ValueError('Rescan requires a parked source-change failure before cleanup or publication')
+            return operator.queue_rescan(target, attempt['attempt_id'])
     elif scope == 'acknowledged':
         if target not in scopes and target not in operator.read()['acknowledged']:
             raise ValueError('Issue is no longer reported')
@@ -128,12 +134,13 @@ document.addEventListener('DOMContentLoaded', () => {
   const actions = {
     runtime: ['drain', 'pause', 'resume'],
     routes: ['drain', 'pause', 'cancel', 'resume'],
-    requests: ['pause', 'cancel', 'resume'],
+    requests: ['pause', 'cancel', 'resume', 'rescan'],
     acknowledged: ['acknowledge', 'unacknowledge'],
     watches: ['watch', 'unwatch']
   };
   function selectScope() {
-    command.replaceChildren(...actions[scope.value].map(action => new Option(action, action)));
+    command.replaceChildren(...actions[scope.value].map(action =>
+      new Option(action === 'rescan' ? 'Rescan and retry' : action, action)));
     form.querySelectorAll('[data-scope]').forEach(section => {
       section.hidden = section.dataset.scope !== scope.value;
     });
@@ -150,6 +157,7 @@ document.addEventListener('DOMContentLoaded', () => {
     scope.value = targetScope;
     selectScope();
     field.value = target;
+    if (button.dataset.controlAction) command.value = button.dataset.controlAction;
     output.textContent = '';
     form.scrollIntoView({block: 'center'});
     const token = document.getElementById('operator-token');
@@ -159,6 +167,7 @@ document.addEventListener('DOMContentLoaded', () => {
     event.preventDefault();
     const target = scope.value === 'runtime' ? '' : form.elements[scope.value].value;
     if (command.value === 'cancel' && !confirm('Cancel at the next safe boundary?')) return;
+    if (command.value === 'rescan' && !confirm('Rescan this folder and transfer its current contents?')) return;
     try {
       const response = await fetch('/api/admin', {
         method: 'POST',
@@ -166,7 +175,8 @@ document.addEventListener('DOMContentLoaded', () => {
         body: JSON.stringify({scope: scope.value, target, action: command.value})
       });
       const result = await response.json();
-      output.textContent = response.ok ? 'Saved. Refresh to update the report.' : result.error;
+      output.textContent = response.ok ? (command.value === 'rescan'
+        ? 'Rescan queued for the next discovery cycle.' : 'Saved. Refresh to update the report.') : result.error;
       if (response.ok && scope.value === 'watches') {
         document.getElementById('watch-labels').textContent = Object.keys(result.watches).sort().join(', ') || 'none';
       }

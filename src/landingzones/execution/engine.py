@@ -13,10 +13,10 @@ import warnings
 
 from landingzones.transfer_events import EVENT_HEADER, create_transfer_event, event_to_tsv_row, new_identifier
 from landingzones.transfer_definitions import normalize_tags
-from landingzones.operator_state import OperatorState, TransferInterrupted
+from landingzones.operator_state import OperatorState, SOURCE_CHANGED, TransferInterrupted, rescan_attempt
 from .adapters import adapter, manifest, matches
 from .model import Step, load_settings, load_steps, local_root, name, resolve_local_endpoint
-from .package import ARCHIVED_LABEL, HOLD_MARKER, LABEL, admit
+from .package import ARCHIVED_LABEL, HOLD_MARKER, LABEL, admit, version
 from .source import Source
 from .progress import Progress, phase_heartbeat
 from .storage import StateStore, TransferBusy
@@ -89,7 +89,7 @@ class Executor:
     def preflight(self, request):
         return self._preflight(request)
 
-    def _preflight(self, request, observed=None):
+    def _preflight(self, request, observed=None, rescan_label=None):
         if not isinstance(request, dict) or set(request) - {'idempotency_key', 'payload_name', 'connection', 'deliveries', 'intake', 'itinerary', 'adapter_options'}:
             raise ValueError('Unsupported request fields')
         key = request.get('idempotency_key')
@@ -152,6 +152,15 @@ class Executor:
             # Discovery already read this inventory and label while holding the
             # route guards. Transfer checks the source again before sending bytes.
             contents, previous, archived = observed
+        source_label = previous
+        if rescan_label is not None:
+            accepted_source = rescan_label.get('source_metadata')
+            if previous is not None and previous != accepted_source and (
+                not isinstance(previous, dict) or previous.get('package_id') != rescan_label['package_id']
+                or previous.get('transfer_run_id', rescan_label['transfer_run_id']) != rescan_label['transfer_run_id']
+            ):
+                raise ValueError('Source now carries a different package identity')
+            previous = dict(rescan_label, manifest=contents, content_version=version(contents))
         label = admit(contents, previous, step.admission_policy, request.get('itinerary'),
                       verification=step.verification)
         if archived is not None:
@@ -168,7 +177,8 @@ class Executor:
             label['tags'] = list(tags)
         adapter_request = transport.prepare_request(options, contents) if hasattr(transport, 'prepare_request') else {}
         # An unlabelled package has a stable local admission key until it receives a label.
-        identity = previous.get('package_id') if isinstance(previous, dict) and previous.get('package_id') == label['package_id'] else None
+        identity = (source_label.get('package_id') if isinstance(source_label, dict)
+                    and source_label.get('package_id') == label['package_id'] else None)
         receipt_parts = [step.runtime_id, step.identifiers, step.source, step.destination, step.operation,
                          identity, label['content_version'], payload]
         # Retained copies already delivered by an ungrouped route must not be
@@ -268,6 +278,20 @@ class Executor:
 
     def _resume(self, state, retry_parked=False):
         self._validate_state(state)
+        request_id = state['request_id']
+        queued = self.operator.read().get('rescans', {}).get(request_id)
+        if queued:
+            if self.operator.admission(state['deliveries'][0]['flow_group']) or self._operator_instruction(state):
+                return state
+            attempt_id = queued['attempt_id']
+            attempt = rescan_attempt(state)
+            if attempt and attempt['attempt_id'] == attempt_id:
+                try:
+                    state = self._rescan(state)
+                except (OSError, ValueError) as exc:
+                    self.operator.finish_rescan(request_id, attempt_id, str(exc))
+                    return state
+            self.operator.finish_rescan(request_id, attempt_id)
         if retry_parked:
             for work in self._work(state):
                 if work['status'] == 'parked':
@@ -276,6 +300,42 @@ class Executor:
                         work['attempt_limit'][phase] = sum(a['phase'] == phase for a in work['attempts']) + work['definition']['max_attempts']
             self.store.save(state)
         return self._execute(state)
+
+    def _rescan(self, state):
+        state = copy.deepcopy(state)
+        work = state['deliveries'][0]['steps'][0]
+        attempt = work['attempts'][-1]
+        request = json.loads(state['request_content'])
+        recorded = Step(**work['definition'])
+        configured = load_steps(self.settings).get(recorded.flow_group, [None])[0]
+        if configured is None or any(getattr(configured, field) != getattr(recorded, field) for field in (
+            'source', 'destination', 'operation', 'identifiers', 'runtime_id', 'system', 'users',
+        )):
+            raise ValueError('The configured route no longer matches the accepted endpoints and operation')
+        plan = self._preflight(request, rescan_label=state['label'])
+        with adapter(configured, self.settings) as transport:
+            if transport.exists(state['payload_name']):
+                raise ValueError('Destination conflict; the existing folder requires review')
+        for path in self.store.root.glob('*.json'):
+            if path == self.store.path(state['request_id']):
+                continue
+            if _matches_receipt(json.loads(path.read_text()), plan):
+                raise ValueError('Another request already accepted this package inventory')
+        accepted = datetime.now(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')
+        attempt['rescan'] = {
+            'event_id': new_identifier(), 'event_time_utc': accepted,
+            'previous_content_version': state['payload_version'], 'previous_step_id': work['step_id'],
+            'previous_definition': work['definition'],
+        }
+        work.update(definition=plan['connection'], status='pending', step_id=new_identifier(), rescan_warning_pending=True)
+        work['attempt_limit'] = dict.fromkeys(work['attempt_limit'], configured.max_attempts)
+        work['attempt_limit']['transfer'] += len(work['attempts'])
+        state.update(manifest=plan['manifest'], label=plan['label'], receipt_key=plan['receipt_key'],
+                     payload_version=plan['label']['content_version'], status='accepted',
+                     total_bytes=sum(item.get('size', 0) for item in plan['manifest'].values()))
+        state['deliveries'][0]['status'] = 'pending'
+        self.store.save(state)
+        return state
 
     def discover(self, connection):
         groups = load_steps(self.settings)
@@ -308,7 +368,6 @@ class Executor:
                 if not source.ready(payload):
                     results.append({'payload_name': payload, 'status': 'waiting', 'reason': 'producer readiness'})
                     continue
-                from .package import version
                 contents = source.inspect(payload)
                 fingerprint = version(contents)
                 label = source.label(payload)
@@ -362,7 +421,7 @@ class Executor:
     def _work(state):
         return ([state['intake']] if state['intake'] else []) + state['deliveries'][0]['steps']
 
-    def _event(self, state, work, attempt, status, phase, message='', progress=None, heartbeat=False):
+    def _event(self, state, work, attempt, status, phase, message='', progress=None, heartbeat=False, rescan=None):
         step = Step(**work['definition'])
         details = {'request_id': state['request_id'], 'package_id': state['payload_id'],
                    'content_version': state['payload_version'], 'detail': message}
@@ -370,8 +429,12 @@ class Executor:
             details['progress'] = progress
         if heartbeat:
             details['heartbeat'] = True
+        if rescan:
+            details['source_rescan'] = {'previous_content_version': rescan['previous_content_version']}
         event = create_transfer_event(step.identifiers, step.system, step.runtime_id, step.users, status, phase,
-            event_time_utc=datetime.now(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z'),
+            event_id=rescan['event_id'] if rescan else None,
+            event_time_utc=(rescan['event_time_utc'] if rescan else
+                            datetime.now(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')),
             run_id=state['run_id'], attempt_id=attempt['attempt_id'], run_name=state['payload_name'],
             flow_group=step.flow_group, source_path=step.source, destination_path=step.destination,
             message=json.dumps(details), tags=','.join(state['label'].get('tags', [])))
@@ -383,8 +446,13 @@ class Executor:
                 if os.fstat(handle.fileno()).st_size == 0:
                     handle.write(EVENT_HEADER + '\n')
                 handle.write(event_to_tsv_row(event) + '\n')
+                if rescan:
+                    handle.flush()
+                    os.fsync(handle.fileno())
         except OSError as exc:
             warnings.warn('Transfer Event append failed: ' + str(exc))
+            return False
+        return True
 
     def _phase(self, state, work, phase, action):
         used = sum(a['phase'] == phase for a in work['attempts'])
@@ -473,7 +541,7 @@ class Executor:
                     raise FileExistsError('Destination conflict')
                 check_transfer_control()
                 if source.inspect(payload) != state['manifest']:
-                    raise ValueError('Source changed since acceptance')
+                    raise ValueError(SOURCE_CHANGED[0])
                 cache = self.store.root / 'source-cache' / work['step_id']
                 if step.rsync_source_pull:
                     with transport.staging_directory(stage) as path:
@@ -484,7 +552,7 @@ class Executor:
                     local = source.materialize(payload, cache, state['manifest'])
                     transport.copy(local, stage, state['manifest'])
                 if source.inspect(payload) != state['manifest']:
-                    raise ValueError('Source changed during transfer')
+                    raise ValueError(SOURCE_CHANGED[1])
                 if not matches(transport.inspect(stage), state['manifest'], step.verification):
                     raise ValueError('Staging verification failed')
                 label = copy.deepcopy(state['label'])
@@ -607,6 +675,13 @@ class Executor:
         if state['status'] == 'completed':
             return state
         for work in self._work(state):
+            if work.get('rescan_warning_pending'):
+                attempt = work['attempts'][-1]
+                if not self._event(state, work, attempt, 'waiting', 'transfer',
+                                   'Changed source rescanned and accepted for retry', rescan=attempt['rescan']):
+                    return state
+                del work['rescan_warning_pending']
+                self.store.save(state)
             if self._operator_stop(state, work):
                 return state
             if state['status'] in ('paused', 'cancelled'):

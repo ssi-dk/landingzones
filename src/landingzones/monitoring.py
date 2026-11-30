@@ -44,6 +44,7 @@ from landingzones.transfer_definitions import (
     normalize_tags_text,
     normalize_transfer_path,
 )
+from landingzones.operator_state import SOURCE_CHANGED
 
 
 metadata = MetaData()
@@ -393,6 +394,16 @@ def _message_fields(event):
     return fields if isinstance(fields, dict) else {}
 
 
+def _is_source_rescan(event, fields):
+    return (event['status'] == 'waiting' and event['phase'] == 'transfer'
+            and isinstance(fields.get('source_rescan'), dict))
+
+
+def rescanned_attempts(events):
+    return {(*_route_key(event), event['attempt_id']) for event in events
+            if _is_source_rescan(event, _message_fields(event))}
+
+
 def _progress_values(value):
     if not isinstance(value, dict):
         return None
@@ -429,6 +440,11 @@ def _attempt_activity(events, now):
                  request if isinstance(request, str) else None)
         key = (*route, event["attempt_id"], event["phase"])
         stamp = event["event_time_utc"]
+        rescanned = _is_source_rescan(event, fields)
+        if rescanned and key in attempts:
+            item = attempts[key]
+            item.update(status='warning', source_changed=False, ended_at_utc=item['ended_at_utc'] or stamp)
+            continue
         previous = routes.get(route)
         if previous and previous != key:
             prior = attempts[previous]
@@ -449,7 +465,9 @@ def _attempt_activity(events, now):
                 sampled_at_utc=None, progress=None,
             )
         item = attempts[key]
-        item.update(is_current=True, status=event["status"], last_event_time_utc=stamp)
+        item.update(is_current=True, status='warning' if rescanned else event['status'], last_event_time_utc=stamp,
+                    source_changed=event['status'] == 'failed' and event['phase'] == 'transfer'
+                    and fields.get('detail', event['message']) in SOURCE_CHANGED)
         if event["status"] != "started":
             item["ended_at_utc"] = stamp
             continue
@@ -707,8 +725,10 @@ def _event_summary(events, definitions_by_key, definitions, now, native_runtime_
     )
     activity = [row for row in _attempt_activity(events, now) if row["is_current"]]
     state = _run_state(events, definition, definitions, activity, native_runtime_ids)
+    resolved = rescanned_attempts(events)
     latest_failure = next(
-        (event for event in reversed(events) if event["status"] == "failed"),
+        (event for event in reversed(events) if event['status'] == 'failed'
+         and (*_route_key(event), event['attempt_id']) not in resolved),
         None,
     )
     attempts = set(
@@ -740,6 +760,7 @@ def _event_summary(events, definitions_by_key, definitions, now, native_runtime_
         tags_value = definition["tags"]
     return {
         "activity": activity,
+        "source_rescan_warning": bool(resolved),
         "deliveries": list(deliveries.values()),
         "run_id": latest["run_id"],
         "run_name": latest["run_name"],
@@ -782,6 +803,7 @@ def _event_summary(events, definitions_by_key, definitions, now, native_runtime_
 def _never_observed_summary(definition):
     return {
         "activity": [],
+        "source_rescan_warning": False,
         "deliveries": [],
         "run_id": None,
         "run_name": None,
