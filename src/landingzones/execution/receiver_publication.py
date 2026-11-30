@@ -102,7 +102,7 @@ def prepare(stage, manifest, label_sha256, verification, gid, directory_mode, la
                     raise ValueError('Staged file checksum differs from accepted manifest')
         if apply:
             if gid is not None:
-                required = directory_mode if directory else 0o660
+                required = directory_mode if directory else 0o664
                 if info.st_gid != gid:
                     os.fchown(fd, -1, gid)
                 if stat.S_IMODE(os.fstat(fd).st_mode) != required:

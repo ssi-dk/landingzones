@@ -54,7 +54,7 @@ class Step:
         return bool(self.publication_group or self.publication_directory_mode)
 
     def publication_mode_for(self, directory):
-        return int(self.publication_directory_mode or '0770', 8) if directory else 0o660
+        return int(self.publication_directory_mode or '0770', 8) if directory else 0o664
 
     def record(self):
         value = asdict(self)

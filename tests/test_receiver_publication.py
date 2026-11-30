@@ -42,7 +42,7 @@ def test_receiver_checks_expected_group_and_fsyncs_every_entry_bottom_up(stage, 
     assert set(flushed) == set(inode_paths.values())
     assert flushed.index(package / 'dir' / 'data') < flushed.index(package / 'dir') < flushed.index(package)
     assert flushed[-2:] == [package.parent, Path(request['root'])]
-    assert all(stat.S_IMODE(p.stat().st_mode) == (0o770 if p.is_dir() else 0o660)
+    assert all(stat.S_IMODE(p.stat().st_mode) == (0o770 if p.is_dir() else 0o664)
                for p in [package, *package.rglob('*')])
 
 

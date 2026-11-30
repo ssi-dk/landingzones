@@ -245,7 +245,7 @@ def test_ready_on_discovery_publishes_the_configured_group_before_handoff(setup,
     assert (published / 'data.txt').read_text() == 'accepted data'
     for path in (published, *published.rglob('*')):
         assert path.stat().st_gid == group.gr_gid
-        assert stat.S_IMODE(path.stat().st_mode) == (int(directory_mode or '0770', 8) if path.is_dir() else 0o660)
+        assert stat.S_IMODE(path.stat().st_mode) == (int(directory_mode or '0770', 8) if path.is_dir() else 0o664)
     assert (published / LABEL).is_file()
     assert executor.discover('a')['results'] == []
 
@@ -975,7 +975,7 @@ def test_sftp_copy_publishes_inheritable_directories_and_keeps_source(setup, ope
     published = root / 'a' / payload.name
     for path in (published, *published.rglob('*')):
         assert path.stat().st_gid == gid
-        assert stat.S_IMODE(path.stat().st_mode) == (int(directory_mode, 8) if path.is_dir() else 0o660)
+        assert stat.S_IMODE(path.stat().st_mode) == (int(directory_mode, 8) if path.is_dir() else 0o664)
     assert payload.is_dir()
     assert stat.S_IMODE((root / '.landingzones-staging-a').stat().st_mode) & 0o077 == 0
 
@@ -1036,7 +1036,7 @@ def test_remote_move_receipt_precedes_source_cleanup(setup, openssh_pipe, monkey
         return
     assert result['status'] == 'completed' and not payload.exists()
     assert (published / 'data.txt').read_text() == 'accepted data'
-    assert all(p.stat().st_gid == gid and stat.S_IMODE(p.stat().st_mode) == (int(directory_mode, 8) if p.is_dir() else 0o660)
+    assert all(p.stat().st_gid == gid and stat.S_IMODE(p.stat().st_mode) == (int(directory_mode, 8) if p.is_dir() else 0o664)
                for p in (published, *published.rglob('*')))
     assert step(result)['published'] and step(result)['cleaned']
 
