@@ -17,10 +17,11 @@ import yaml
 from landingzones.execution.engine import Executor
 from landingzones.execution.adapters import LocalAdapter
 from landingzones.execution import adapters, source as source_module
+from landingzones.execution import route_heartbeat
 from landingzones.execution.package import ARCHIVED_LABEL, HOLD_MARKER, LABEL, admit
 from landingzones.execution.storage import TransferBusy
 from landingzones.execution.storage import StateStore
-from landingzones.monitoring import ingest_event_spool, query_run_detail, query_run_summaries, sync_transfer_definitions
+from landingzones.monitoring import ingest_event_spool, query_route_heartbeats, query_run_detail, query_run_summaries, sync_transfer_definitions
 from landingzones.monitoring_service import MonitoringApplication
 from landingzones.transfer_definitions import TransferDefinition
 
@@ -503,6 +504,92 @@ def test_cli_discovery(setup):
     assert main(['--config', str(config), 'transfer', 'discover', '--connection', 'a']) == 0
 
 
+def enable_route_heartbeat(config):
+    settings = yaml.safe_load(config.read_text())
+    settings['transfer_heartbeats'] = {'a': 3600}
+    config.write_text(yaml.safe_dump(settings))
+
+
+def test_route_heartbeat_schedule_cleanup_and_reporting(setup, monkeypatch):
+    root, payload, rows, _, config, _ = setup
+    shutil.rmtree(payload)
+    enable_route_heartbeat(config)
+    from types import SimpleNamespace
+    clock = SimpleNamespace(time=lambda: 10_000)
+    monkeypatch.setattr(route_heartbeat, 'time', clock)
+    executor = Executor(config)
+    assert executor.discover('a')['results'] == []
+    assert Executor(config).discover('a')['results'] == []  # Persisted across executor processes.
+    assert not list(payload.parent.iterdir()) and not list((root / 'a').iterdir())
+
+    spool = root / 'events.tsv'
+    database = f'sqlite:///{root / "monitor.sqlite"}'
+    ingest_event_spool(database, spool)
+    checks = query_route_heartbeats(database, latest=False)
+    assert len(checks) == 1 and checks[0]['status'] == 'passed' and checks[0]['interval_seconds'] == 3600
+    assert query_run_summaries(database) == []
+
+    clock.time = lambda: 13_600
+    executor.operator.change('routes', 'a', 'drain')
+    assert executor.discover('a')['held']
+    executor.operator.change('routes', 'a', 'resume')
+    original_transfer = route_heartbeat._transfer
+
+    def corrupt(step, source, destination, content, lock):
+        original_transfer(step, source, destination, content, lock)
+        Path(destination.file).write_bytes(b'wrong heartbeat')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(route_heartbeat, '_transfer', corrupt)
+        assert executor.discover('a')['status'] == 'completed'
+    assert not list(payload.parent.iterdir()) and not list((root / 'a').iterdir())
+    ingest_event_spool(database, spool)
+    assert [check['status'] for check in query_route_heartbeats(database, latest=False)] == ['failed', 'passed']
+    assert len(query_route_heartbeats(database)) == 1
+    app = MonitoringApplication(database)
+    report = app.respond('/')[2]
+    assert 'Route heartbeats' in report and 'Verify destination bytes' in report
+    assert query_run_summaries(database) == []
+    assert json.loads(app.respond('/api/heartbeats', 'system=other')[2])['heartbeats'] == []
+
+    clock.time = lambda: 17_200
+    assert executor.discover('a')['status'] == 'completed'
+    ingest_event_spool(database, spool)
+    assert query_route_heartbeats(database)[0]['status'] == 'passed'
+    assert len(query_route_heartbeats(database, latest=False)) == 3
+
+
+def test_route_heartbeat_recovers_private_probe_after_cleanup_failure(setup, monkeypatch):
+    root, payload, _, _, config, _ = setup
+    shutil.rmtree(payload)
+    enable_route_heartbeat(config)
+    from types import SimpleNamespace
+    clock = SimpleNamespace(time=lambda: 10_000)
+    monkeypatch.setattr(route_heartbeat, 'time', clock)
+    cleanup = route_heartbeat.ProbeLocation.cleanup
+
+    def block_destination_cleanup(location):
+        if location.path.parent == root / 'a':
+            raise PermissionError('Fixture disables destination cleanup')
+        cleanup(location)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(route_heartbeat.ProbeLocation, 'cleanup', block_destination_cleanup)
+        Executor(config).discover('a')
+    remainder, = (root / 'a').iterdir()
+    assert remainder.name.startswith('.landingzones-heartbeat-')
+    checkpoint, = (root / 'state' / 'heartbeats').glob('*.json')
+    assert json.loads(checkpoint.read_text())['probe'] in remainder.name
+
+    clock.time = lambda: 13_600
+    Executor(config).discover('a')
+    assert not list((root / 'a').iterdir()) and not list(payload.parent.iterdir())
+    assert 'probe' not in json.loads(checkpoint.read_text())
+    database = f'sqlite:///{root / "monitor.sqlite"}'
+    ingest_event_spool(database, root / 'events.tsv')
+    assert [probe['status'] for probe in query_route_heartbeats(database, latest=False)] == ['passed', 'failed']
+
+
 def test_runtime_lock_excludes_concurrent_execution(tmp_path):
     store = StateStore(tmp_path)
     with store.locked():
@@ -553,6 +640,29 @@ def credentials(config):
     settings = yaml.safe_load(config.read_text())
     settings['credentials'] = {'test': {'private_key_file': '/unused/key', 'known_hosts_file': '/unused/hosts'}}
     config.write_text(yaml.safe_dump(settings))
+
+
+@pytest.mark.parametrize('direction', ['pull', 'push'])
+@pytest.mark.parametrize('transport', ['sftp', 'rsync'])
+def test_route_heartbeat_uses_remote_transport(setup, filesystem_sftp, monkeypatch, direction, transport):
+    root, payload, rows, write, config, _ = setup
+    shutil.rmtree(payload)
+    if transport == 'rsync':
+        local_rsync_shell(root, monkeypatch)
+    if direction == 'pull':
+        scheme = 'ssh' if transport == 'rsync' else 'sftp'
+        rows[0]['source'] = f'{scheme}://producer@example.invalid{payload.parent}'
+    else:
+        rows[0]['destination'] = f'sftp://receiver@example.invalid{root / "a"}'
+    rows[0].update(credential_ref='test', adapter='local' if (transport, direction) == ('sftp', 'pull') else transport)
+    write()
+    credentials(config)
+    enable_route_heartbeat(config)
+    assert Executor(config).discover('a')['results'] == []
+    database = f'sqlite:///{root / "monitor.sqlite"}'
+    ingest_event_spool(database, root / 'events.tsv')
+    assert query_route_heartbeats(database)[0]['status'] == 'passed'
+    assert not list(payload.parent.iterdir()) and not list((root / 'a').iterdir())
 
 
 def test_configured_remote_pull_and_cleanup_use_local_handoff(setup, filesystem_sftp):

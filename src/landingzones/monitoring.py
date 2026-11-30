@@ -34,6 +34,7 @@ from sqlalchemy.engine import make_url
 from landingzones.transfer_events import (
     EVENT_COLUMNS,
     EVENT_HEADER,
+    ROUTE_HEARTBEAT_MARKER,
     UnsupportedEventSchema,
     event_from_tsv_row,
     new_identifier,
@@ -379,7 +380,9 @@ def _activity_events(route_filters):
     ).where(sampled, *route_filters).cte("attempt_samples")
     selected = select(bounds.c.first_id).union(select(bounds.c.last_id))
     return select(*[table[column] for column in EVENT_COLUMNS]).where(
-        or_(~sampled, table.ingestion_order.in_(selected)), *route_filters
+        or_(~sampled, table.ingestion_order.in_(selected)),
+        or_(table.message.is_(None), ~table.message.contains(ROUTE_HEARTBEAT_MARKER, autoescape=True)),
+        *route_filters,
     ).order_by(*_event_order())
 
 
@@ -865,6 +868,36 @@ def query_route_definitions(database_url):
     engine = create_monitoring_schema(database_url)
     with engine.connect() as connection:
         return [dict(row) for row in connection.execute(select(transfer_definitions)).mappings()]
+
+
+def query_route_heartbeats(database_url, *, runtime_ids=None, systems=None, transfer_identifiers=None,
+                           latest=True):
+    """Return the latest heartbeat per route or up to 100 recent results."""
+    table = transfer_events.c
+    fields = (table.runtime_id, table.system, table.transfer_identifier)
+    filters = [field.in_(values) for field, values in zip(fields, (runtime_ids, systems, transfer_identifiers))
+               if values]
+    order = tuple(key.desc() for key in _event_order())
+    rows = select(*fields, table.event_time_utc, table.status, table.message).where(
+        table.message.contains(ROUTE_HEARTBEAT_MARKER, autoescape=True), *filters,
+    )
+    if latest:
+        ranked = rows.add_columns(func.row_number().over(partition_by=fields, order_by=order).label('rank')).subquery()
+        statement = select(ranked).where(ranked.c.rank == 1).order_by(
+            ranked.c.system, ranked.c.runtime_id, ranked.c.transfer_identifier,
+        )
+    else:
+        statement = rows.order_by(*order).limit(100)
+    engine = create_monitoring_schema(database_url)
+    with engine.connect() as connection:
+        results = [dict(row) for row in connection.execute(statement).mappings()]
+    for row in results:
+        info = _message_fields(row)
+        row.update(interval_seconds=info.get('interval_seconds'), detail=info.get('detail'),
+                   status='passed' if row['status'] == 'completed' else 'failed')
+        row.pop('message')
+        row.pop('rank', None)
+    return results
 
 
 def query_run_summaries(

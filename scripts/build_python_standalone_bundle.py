@@ -394,7 +394,11 @@ def write_bundle_metadata(dist_root, runtime, source, packages):
         **source,
         "platform": {"system": runtime["system"], "machine": runtime["machine"]},
         "python_version": runtime["version"],
-        "capabilities": ["sftp", "ena", "local-publication-group", "durable-sftp-move", "size-only-transfers", "rsync-source-pull", "rsync-destination-push", "batched-rsync-publication", "concurrent-transfer-slots", "live-transfer-progress", "route-discovery-status", "publication-directory-775"],
+        "capabilities": [
+            "sftp", "ena", "local-publication-group", "durable-sftp-move", "size-only-transfers", "rsync-source-pull",
+            "rsync-destination-push", "batched-rsync-publication", "concurrent-transfer-slots", "live-transfer-progress",
+            "route-discovery-status", "publication-directory-775", "route-heartbeats",
+        ],
         "packages": packages,
     }
     publication = publication_metadata(source)

@@ -5,7 +5,10 @@
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import csv
+import fcntl
 import io
+import os
+from pathlib import Path
 import uuid
 
 
@@ -38,6 +41,7 @@ EVENT_COLUMNS = (
     "message",
 )
 EVENT_HEADER = "\t".join(EVENT_COLUMNS)
+ROUTE_HEARTBEAT_MARKER = '"kind": "route_heartbeat"'
 EVENT_STATUSES = frozenset(("waiting", "started", "delivered", "completed", "failed"))
 LEGACY_EVENT_PHASES = frozenset(("discovery", "readiness", "transfer", "promotion", "cleanup"))
 EVENT_PHASES = LEGACY_EVENT_PHASES | {"submission"}
@@ -193,6 +197,19 @@ def event_to_tsv_row(event):
     _validate_event(event)
     values = asdict(event)
     return "\t".join(sanitize_tsv_value(values[column]) for column in EVENT_COLUMNS)
+
+
+def append_transfer_event(path, event, *, durable=False):
+    spool = Path(path)
+    spool.parent.mkdir(parents=True, exist_ok=True)
+    with spool.open('a') as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        if os.fstat(stream.fileno()).st_size == 0:
+            stream.write(EVENT_HEADER + '\n')
+        stream.write(event_to_tsv_row(event) + '\n')
+        if durable:
+            stream.flush()
+            os.fsync(stream.fileno())
 
 
 def event_from_tsv_row(row):

@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
 from landingzones.scheduler_status import read_scheduler_status
 from landingzones.monitoring import (
     AWAITING_DOWNSTREAM, _is_source_rescan, _message_fields, _route_key, ingest_event_spool,
-    query_route_definitions, query_run_detail, query_run_summaries, rescanned_attempts,
+    query_route_definitions, query_route_heartbeats, query_run_detail, query_run_summaries, rescanned_attempts,
 )
 from landingzones.operator_dashboard import (
     NOTIFICATION_SCRIPT, admin_controls, admin_token, apply_action, auth_matches, matching_notifications,
@@ -347,6 +347,25 @@ def _scheduler_section(status):
             '<th>Worker PID</th></tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div></section>')
 
 
+def _heartbeat_section(rows):
+    if not rows:
+        return ''
+    entries = []
+    for row in rows:
+        status = 'Passed' if row['status'] == 'passed' else 'Failed'
+        style = 'progress-complete' if status == 'Passed' else 'progress-failed'
+        stamp = escape(row['event_time_utc'])
+        interval = row['interval_seconds']
+        interval_text = f'{interval:,} s' if type(interval) is int else '—'
+        entries.append(f'<tr><td>{escape(row["transfer_identifier"])}</td><td>{escape(row["system"])}</td>'
+                       f'<td>{escape(row["runtime_id"])}</td><td class="nowrap"><time>{stamp}</time></td>'
+                       f'<td>{interval_text}</td>'
+                       f'<td><strong class="{style}">{status}</strong><small>{escape(row["detail"] or "")}</small></td></tr>')
+    return ('<section id="heartbeats"><h2>Route heartbeats</h2><div class="table-scroll"><table>'
+            '<thead><tr><th>Route</th><th>System</th><th>Runtime</th><th>Last check (UTC)</th>'
+            '<th>Interval</th><th>Result</th></tr></thead><tbody>' + ''.join(entries) + '</tbody></table></div></section>')
+
+
 def _render_runs(
     runs,
     query_string="",
@@ -361,6 +380,7 @@ def _render_runs(
     local_runtime_ids=(),
     local_system=None,
     map_hosts=(),
+    heartbeats=(),
 ):
     operator = operator or {'runtime': '', 'routes': {}, 'requests': {}, 'acknowledged': {}, 'watches': {}}
     now = datetime.fromisoformat((queried_at_utc or _queried_at_utc()).replace("Z", "+00:00"))
@@ -541,7 +561,7 @@ def _render_runs(
     administration = admin_controls(routes, all_runs, issues, operator, local_system) if admin else ''
     return _page(
         "Landing Zones Transfer Runs", _search_form(query_string, tags, admin) + diagram +
-        recent_completions(runs, now) + administration + metrics + notices +
+        recent_completions(runs, now) + _heartbeat_section(heartbeats) + administration + metrics + notices +
         '<section id="current"><h2>Current runs</h2><div class="run-list">' +
         (current or '<p class="empty">No current attempts reported.</p>') + '</div></section>' +
         '<section id="attention"><h2>Needs attention</h2><div class="run-list">' +
@@ -667,6 +687,12 @@ class MonitoringApplication:
     def respond(self, path, query_string=""):
         """Return an HTTP-style status, headers, and text response body."""
         queried_at_utc = _queried_at_utc()
+        filters = _query_filters(query_string)
+        heartbeat_filters = {key: values for key, values in filters.items()
+                             if key in ('runtime_ids', 'systems', 'transfer_identifiers')}
+        if path == '/api/heartbeats':
+            return _json_response({'queried_at_utc': queried_at_utc,
+                                   'heartbeats': query_route_heartbeats(self.database_url, latest=False, **heartbeat_filters)})
         if path == "/api/scheduler":
             return _json_response({"queried_at_utc": queried_at_utc,
                                    "scheduler": self._scheduler(query_string, queried_at_utc)})
@@ -674,7 +700,7 @@ class MonitoringApplication:
             runs = query_run_summaries(
                 self.database_url,
                 native_runtime_ids=self.scheduler_runtime_ids,
-                **_query_filters(query_string)
+                **filters
             )
             result = {"queried_at_utc": queried_at_utc, "runs": runs}
             scheduler = self._scheduler(query_string, queried_at_utc)
@@ -707,7 +733,6 @@ class MonitoringApplication:
             )
         if path == "/" or (path == "/admin" and self.token):
             admin = path == '/admin'
-            filters = _query_filters(query_string)
             runs = query_run_summaries(
                 self.database_url,
                 native_runtime_ids=self.scheduler_runtime_ids,
@@ -734,6 +759,7 @@ class MonitoringApplication:
                     local_runtime_ids=self.scheduler_runtime_ids,
                     local_system=self.execution_system,
                     map_hosts=self.map_hosts,
+                    heartbeats=query_route_heartbeats(self.database_url, **heartbeat_filters),
                 ),
             )
         return _json_response({"error": "Not found"}, status=404)

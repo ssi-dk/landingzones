@@ -152,6 +152,12 @@ def load_settings(config_file, *, resolve_credentials=True, validate_context=Tru
     rules = settings.setdefault('run_tag_rules', [])
     if not isinstance(rules, list):
         raise ValueError('run_tag_rules must be a list')
+    heartbeats = settings.setdefault('transfer_heartbeats', {})
+    if not isinstance(heartbeats, dict) or any(
+        not isinstance(route, str) or not route or type(interval) is not int or interval < 1
+        for route, interval in heartbeats.items()
+    ):
+        raise ValueError('transfer_heartbeats must map connection names to positive intervals in seconds')
     for rule in rules:
         if (not isinstance(rule, dict) or set(rule) - {'tag', 'name_glob', 'file_exists'}
                 or not re.fullmatch(r'[a-z0-9][a-z0-9_.-]{0,63}', str(rule.get('tag', '')))
@@ -186,14 +192,19 @@ def load_settings(config_file, *, resolve_credentials=True, validate_context=Tru
 def load_steps(settings, *, validate_credentials=True):
     selected = []
     identities = set()
+    heartbeat_routes = set(settings.get('transfer_heartbeats', {}))
     with open(settings['transfers_file']) as handle:
         rows = csv.DictReader((line for line in handle if not line.startswith('#')), delimiter='\t')
         for row in rows:
             if None in row or any(v is None for v in row.values()):
                 raise ValueError('Malformed transfer table')
-            if row.get('enabled', '').upper() != 'TRUE' or row.get('executor', 'legacy') != 'python':
+            if row.get('executor', 'legacy') != 'python':
                 continue
-            if row['runtime_id'] not in settings['runtime_ids']:
+            if (heartbeat_routes and row.get('runtime_id') in settings['runtime_ids']
+                    and (row.get('system'), row.get('users')) == (settings['execution_context']['system'],
+                                                                  settings['execution_context']['user'])):
+                heartbeat_routes.discard(row.get('flow_group'))
+            if row.get('enabled', '').upper() != 'TRUE' or row['runtime_id'] not in settings['runtime_ids']:
                 continue
             if (row['system'], row['users']) != (settings['execution_context']['system'], settings['execution_context']['user']):
                 raise ValueError('Selected route is owned by another execution context')
@@ -212,6 +223,8 @@ def load_steps(settings, *, validate_credentials=True):
             if step.adapter not in ('local', 'rsync', 'sftp', 'ena') or step.operation not in ('copy', 'move'):
                 raise ValueError('Unsupported adapter or operation')
             if step.adapter == 'ena':
+                if step.flow_group in settings.get('transfer_heartbeats', {}):
+                    raise ValueError('A transfer heartbeat requires a filesystem destination')
                 if step.archive_handoff_label:
                     raise ValueError('Handoff label archiving requires a folder destination')
                 if step.operation != 'copy' or step.verification != 'checksum':
@@ -260,6 +273,8 @@ def load_steps(settings, *, validate_credentials=True):
             if validate_credentials and (step.sftp_publication or step.destination.startswith('ssh://')) and step.credential_ref not in settings.get('credentials', {}):
                 raise ValueError('Missing SFTP credential reference')
             selected.append(step)
+    if heartbeat_routes:
+        raise ValueError('Unknown transfer heartbeat connections: ' + ', '.join(sorted(heartbeat_routes)))
     groups = {}
     for step in selected:
         groups.setdefault(step.flow_group, []).append(step)

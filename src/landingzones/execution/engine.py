@@ -3,20 +3,19 @@ from contextlib import contextmanager
 import copy
 from dataclasses import replace
 from datetime import datetime, timezone
-import fcntl
 from fnmatch import fnmatchcase
 import hashlib
-import os
 import json
 from pathlib import Path
 import warnings
 
-from landingzones.transfer_events import EVENT_HEADER, create_transfer_event, event_to_tsv_row, new_identifier
+from landingzones.transfer_events import append_transfer_event, create_transfer_event, new_identifier
 from landingzones.transfer_definitions import normalize_tags
 from landingzones.operator_state import OperatorState, SOURCE_CHANGED, TransferInterrupted, rescan_attempt
 from .adapters import adapter, manifest, matches
 from .model import Step, load_settings, load_steps, local_root, name, resolve_local_endpoint
 from .package import ARCHIVED_LABEL, HOLD_MARKER, LABEL, admit, version
+from .route_heartbeat import check_due_heartbeat
 from .source import Source
 from .progress import Progress, phase_heartbeat
 from .storage import StateStore, TransferBusy
@@ -343,6 +342,9 @@ class Executor:
             raise ValueError('Unknown configured connection')
         step = groups[connection][0]
         with self._route(connection, step=step) as pending:
+            interval = self.settings['transfer_heartbeats'].get(connection)
+            if interval is not None and not self.operator.admission(connection):
+                check_due_heartbeat(step, self.settings, self.store.execution_lock, interval)
             return self._discover(step, pending)
 
     def _discover(self, step, pending):
@@ -439,16 +441,7 @@ class Executor:
             flow_group=step.flow_group, source_path=step.source, destination_path=step.destination,
             message=json.dumps(details), tags=','.join(state['label'].get('tags', [])))
         try:
-            spool = Path(self.settings['event_spool'])
-            spool.parent.mkdir(parents=True, exist_ok=True)
-            with spool.open('a') as handle:
-                fcntl.flock(handle, fcntl.LOCK_EX)
-                if os.fstat(handle.fileno()).st_size == 0:
-                    handle.write(EVENT_HEADER + '\n')
-                handle.write(event_to_tsv_row(event) + '\n')
-                if rescan:
-                    handle.flush()
-                    os.fsync(handle.fileno())
+            append_transfer_event(self.settings['event_spool'], event, durable=bool(rescan))
         except OSError as exc:
             warnings.warn('Transfer Event append failed: ' + str(exc))
             return False
