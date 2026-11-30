@@ -628,6 +628,8 @@ def handle_monitor_serve(args, extra_args):
         ingestion['execution_system'] = config.monitoring_execution_system
     if config.monitoring_admin_token_file is not None:
         ingestion['admin_token_file'] = config.monitoring_admin_token_file
+    if config.monitoring_admin_password_file is not None:
+        ingestion['admin_password_file'] = config.monitoring_admin_password_file
     map_hosts = config.monitoring_map_hosts
     if map_hosts:
         ingestion['map_hosts'] = map_hosts

@@ -1,4 +1,5 @@
 """Independent-center identity, retention and consumer handoff contracts."""
+from base64 import b64encode
 import csv
 import errno
 import grp
@@ -106,20 +107,21 @@ def test_admin_rescans_changed_source_and_preserves_warning_history(setup, monke
     token = root / 'token'
     token.write_text('a' * 32)
     token.chmod(0o600)
+    basic = 'Basic ' + b64encode(b'admin:' + b'a' * 32).decode()
     app = MonitoringApplication(database, root / 'state', ('test',), token, rows[0]['system'])
     action = json.dumps({'scope': 'requests', 'target': failed['request_id'], 'action': 'rescan'})
-    assert 'Rescan and retry' in app.respond('/admin')[2]
+    assert 'Rescan and retry' in app.respond('/admin', authorization=basic)[2]
     assert 'data-control-action="rescan"' not in app.respond('/')[2]
     assert app.operate('', action)[0] == 401
     assert app.operate('Bearer ' + 'a' * 32, action)[0] == 200
 
     (payload / HOLD_MARKER).touch()
     assert executor.discover('a')['status'] == 'blocked'
-    assert 'Package is held' in app.respond('/admin')[2]
+    assert 'Package is held' in app.respond('/admin', authorization=basic)[2]
     (payload / HOLD_MARKER).unlink()
     (root / 'a' / payload.name).mkdir()
     assert executor.discover('a')['status'] == 'blocked'
-    assert 'Destination conflict' in app.respond('/admin')[2]
+    assert 'Destination conflict' in app.respond('/admin', authorization=basic)[2]
     (root / 'a' / payload.name).rmdir()
     executor.operator.change('routes', 'a', 'drain')
     assert executor.discover('a')['held'] and payload.exists()

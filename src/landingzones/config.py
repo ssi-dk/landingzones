@@ -345,7 +345,14 @@ class Config:
 
     @property
     def monitoring_admin_token_file(self):
-        configured = self._get_value('monitoring_admin_token_file', 'LZ_MONITORING_ADMIN_TOKEN_FILE', '')
+        return self._monitoring_credential_file('monitoring_admin_token_file', 'LZ_MONITORING_ADMIN_TOKEN_FILE')
+
+    @property
+    def monitoring_admin_password_file(self):
+        return self._monitoring_credential_file('monitoring_admin_password_file', 'LZ_MONITORING_ADMIN_PASSWORD_FILE')
+
+    def _monitoring_credential_file(self, key, environment):
+        configured = self._get_value(key, environment, '')
         if not configured:
             return None
         origin = self._config_file or _default_config_file()

@@ -1,10 +1,7 @@
 """Authenticated operator actions for the monitoring report."""
 from datetime import datetime
 from html import escape
-import hmac
-import os
 import re
-import stat
 
 from .execution.storage import StateStore
 from .operator_state import rescan_attempt
@@ -24,28 +21,6 @@ def matching_notifications(runs, watches):
         if any(key in watches and ended >= datetime.fromisoformat(watches[key]) for key in selectors):
             results.append((stamp, run['run_id'], run['run_name'] or run['directory'] or run['run_id']))
     return sorted(results, reverse=True)
-
-
-def admin_token(path):
-    if not path:
-        return None
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None
-    with os.fdopen(fd, 'rb') as file:
-        info = os.fstat(file.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.geteuid():
-            raise ValueError('Monitoring admin token file must be private and owned by the service account')
-        token = file.read(513).strip()
-    if not re.fullmatch(rb'[A-Za-z0-9_-]{32,128}', token):
-        raise ValueError('Monitoring admin token must contain 32–128 URL-safe characters')
-    return token
-
-
-def auth_matches(token, authorization):
-    return token is not None and authorization.startswith('Bearer ') and hmac.compare_digest(
-        token, authorization[7:].encode('utf-8'))
 
 
 def apply_action(operator, routes, scopes, payload):
@@ -106,7 +81,6 @@ def admin_controls(routes, runs, issues, controls, local_system=None):
     return f"""
 <section id="operator"><h2>Operator controls</h2>
 <form id="operator-form" class="toolbar" method="post" action="/api/admin">
-<label>Admin token <input id="operator-token" type="password" autocomplete="off" required></label>
 <label>Target <select name="scope">
 <option value="runtime">Runtime</option><option value="routes">Route</option>
 <option value="requests">Transfer request</option><option value="acknowledged">Issue</option>
@@ -160,8 +134,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (button.dataset.controlAction) command.value = button.dataset.controlAction;
     output.textContent = '';
     form.scrollIntoView({block: 'center'});
-    const token = document.getElementById('operator-token');
-    (token.value ? command : token).focus({preventScroll: true});
+    command.focus({preventScroll: true});
   });
   form.addEventListener('submit', async event => {
     event.preventDefault();
@@ -171,7 +144,8 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       const response = await fetch('/api/admin', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + document.getElementById('operator-token').value},
+        credentials: 'same-origin',
+        headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({scope: scope.value, target, action: command.value})
       });
       const result = await response.json();

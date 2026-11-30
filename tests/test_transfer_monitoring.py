@@ -2,7 +2,9 @@
 # -*- coding: utf-8 -*-
 """Integration tests for database-backed Transfer Event monitoring."""
 
+from base64 import b64encode
 import csv
+import hashlib
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
@@ -910,6 +912,7 @@ def test_dashboard_admin_controls_notifications_and_issue_acknowledgements(tmp_p
     token_file = tmp_path / "token"
     token_file.write_text("a" * 32)
     token_file.chmod(0o600)
+    basic = 'Basic ' + b64encode(b'admin:' + b'a' * 32).decode()
     application = MonitoringApplication(database_url, tmp_path, ("runtime",), token_file)
     token = "Bearer " + "a" * 32
 
@@ -918,7 +921,7 @@ def test_dashboard_admin_controls_notifications_and_issue_acknowledgements(tmp_p
 
     assert "<svg" in application.respond("/")[2]
     assert "operator-form" not in application.respond("/")[2]
-    assert 'id="operator-form"' in application.respond("/admin")[2]
+    assert 'id="operator-form"' in application.respond("/admin", authorization=basic)[2]
     assert command("routes", "route", "drain", "") == 401
     assert command("routes", "another", "drain") == 400
     assert command("routes", "route", "drain") == 200
@@ -942,6 +945,38 @@ def test_dashboard_admin_controls_notifications_and_issue_acknowledgements(tmp_p
     assert "No failed runs or stale attempts in this view." in report
     assert "failure" in report
     assert failed.event_id in application.respond(f"/api/runs/{failed.run_id}")[2]
+
+
+def test_admin_password_gates_the_page_and_actions(tmp_path):
+    database = f"sqlite:///{tmp_path / 'password.sqlite'}"
+    verifier = tmp_path / 'verifier'
+    password = b'fixture password: separate from its vault unlock'
+    salt = b'0' * 16
+    derived = hashlib.pbkdf2_hmac('sha256', password, salt, 600_000)
+    verifier.write_text(f'pbkdf2-sha256${600_000}${salt.hex()}${derived.hex()}\n')
+    verifier.chmod(0o600)
+    app = MonitoringApplication(database, tmp_path, ('test',), admin_password_file=verifier)
+    authorization = 'Basic ' + b64encode(b'admin:' + password).decode()
+    wrong = 'Basic ' + b64encode(b'admin:incorrect').decode()
+    action = json.dumps({'scope': 'runtime', 'target': '', 'action': 'drain'})
+
+    status, headers, page = app.respond('/admin')
+    assert status == 401 and headers['WWW-Authenticate'].startswith('Basic ')
+    assert 'operator-form' not in page
+    assert app.respond('/')[0] == 200
+    assert app.respond('/admin', authorization=wrong)[0] == 401
+    assert app.respond('/admin', authorization='Basic !!!')[0] == 401
+    assert app.respond('/admin', authorization=authorization, local_transport=False)[0] == 403
+    status, _, page = app.respond('/admin', authorization=authorization)
+    assert status == 200 and 'id="operator-form"' in page
+    assert 'operator-token' not in page and password.decode() not in page
+    assert app.operate('Bearer ' + password.decode(), action)[0] == 401
+    assert app.operate(authorization, action, local_transport=False)[0] == 403
+    assert app.operate(authorization, action)[0] == 200
+    assert app.operator.admission('anything') == 'drain'
+    verifier.chmod(0o644)
+    assert app.respond('/admin', authorization=authorization)[0] == 404
+    assert app.operate(authorization, action)[0] == 404
 
 
 def test_shared_database_keeps_definitions_and_admin_scope_per_system(tmp_path):
@@ -1632,6 +1667,7 @@ def test_route_map_uses_configured_hosts_stage_arrivals_and_filtered_run_details
     token = tmp_path / "token"
     token.write_text("a" * 32)
     token.chmod(0o600)
+    basic = 'Basic ' + b64encode(b'admin:' + b'a' * 32).decode()
     app = MonitoringApplication(url, tmp_path, ("prod",), token, "controller", map_hosts=[
         dict(label="Sequencers", kind="sequencer", aliases=["instrument.example"]),
         dict(label="Calc", kind="server", aliases=["controller"]),
@@ -1690,7 +1726,7 @@ def test_route_map_uses_configured_hosts_stage_arrivals_and_filtered_run_details
     assert 'value="archive" selected' in filtered and 'value="priority"' in filtered
     assert 'class="map-row transferring"' in filtered
     assert "panel-flight" not in filtered
-    admin = app.respond("/admin")[2]
+    admin = app.respond("/admin", authorization=basic)[2]
     assert f'data-control-scope="requests" data-control-target="{"b" * 64}"' in admin
     assert 'data-control-scope="routes" data-control-target="push"' in admin
     assert 'data-control-scope="routes" data-control-target="remote"' not in admin

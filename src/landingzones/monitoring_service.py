@@ -5,6 +5,7 @@
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from ipaddress import ip_address
 import logging
 import math
 import time
@@ -16,9 +17,8 @@ from landingzones.monitoring import (
     AWAITING_DOWNSTREAM, _is_source_rescan, _message_fields, _route_key, ingest_event_spool,
     query_route_definitions, query_route_heartbeats, query_run_detail, query_run_summaries, rescanned_attempts,
 )
-from landingzones.operator_dashboard import (
-    NOTIFICATION_SCRIPT, admin_controls, admin_token, apply_action, auth_matches, matching_notifications,
-)
+from landingzones.admin_auth import ADMIN_CHALLENGE, auth_matches, read_credential
+from landingzones.operator_dashboard import NOTIFICATION_SCRIPT, admin_controls, apply_action, matching_notifications
 from landingzones.operator_state import OperatorState
 from landingzones.route_map import recent_completions, route_map
 from landingzones.route_map_style import MAP_CSS
@@ -620,23 +620,36 @@ class MonitoringApplication:
     """Request boundary that queries current database state for every call."""
 
     def __init__(self, database_url, scheduler_state_dir=None, scheduler_runtime_ids=(), admin_token_file=None,
-                 execution_system=None, map_hosts=()):
+                 execution_system=None, map_hosts=(), admin_password_file=None):
         self.database_url = database_url
         self.scheduler_state_dir = scheduler_state_dir
         self.scheduler_runtime_ids = scheduler_runtime_ids
         self.execution_system = execution_system
         self.map_hosts = map_hosts
         self.operator = OperatorState(scheduler_state_dir) if scheduler_state_dir is not None else None
-        if admin_token_file and (not self.operator or len(scheduler_runtime_ids) != 1):
+        if admin_password_file and admin_token_file:
+            raise ValueError('Configure a password verifier or a legacy administration token')
+        self.admin_password = admin_password_file is not None
+        self.admin_credential_file = admin_password_file or admin_token_file
+        if self.admin_credential_file and (not self.operator or len(scheduler_runtime_ids) != 1):
             raise ValueError('Admin mode requires exactly one local configured runtime')
-        self.admin_token_file = admin_token_file
 
     @property
-    def token(self):
+    def admin_credential(self):
         try:
-            return admin_token(self.admin_token_file)
+            return read_credential(self.admin_credential_file, password=self.admin_password)
         except (ValueError, OSError):
             return None
+
+    def _admin_denial(self, authorization, *, browser, local_transport):
+        credential = self.admin_credential
+        if credential is None:
+            return 404, {}, 'Administration is disabled'
+        if not local_transport and (browser or self.admin_password or authorization.lower().startswith('basic ')):
+            return 403, {}, 'Open administration through an SSH tunnel or a same-host HTTPS proxy'
+        if not auth_matches(credential, authorization, password=self.admin_password, browser=browser):
+            return 401, {'WWW-Authenticate': ADMIN_CHALLENGE}, 'Valid administration credentials required'
+        return None
 
     def _local_routes(self, definitions):
         return {
@@ -645,12 +658,12 @@ class MonitoringApplication:
             and (self.execution_system is None or route['system'] == self.execution_system)
         }
 
-    def operate(self, authorization, raw):
-        token = self.token
-        if not token:
-            return _json_response({'error': 'Administration is disabled'}, status=404)
-        if not auth_matches(token, authorization):
-            return _json_response({'error': 'Valid administration token required'}, status=401)
+    def operate(self, authorization, raw, *, local_transport=True):
+        denial = self._admin_denial(authorization, browser=False, local_transport=local_transport)
+        if denial:
+            status, extra_headers, message = denial
+            _, headers, body = _json_response({'error': message}, status=status)
+            return status, headers | extra_headers, body
         definitions = query_route_definitions(self.database_url)
         runs = query_run_summaries(self.database_url, native_runtime_ids=self.scheduler_runtime_ids)
         issues = {run['issue_id'] for run in runs if run['issue_id'] and 'failed' in run['state']}
@@ -684,7 +697,7 @@ class MonitoringApplication:
         ]
         return status
 
-    def respond(self, path, query_string=""):
+    def respond(self, path, query_string="", authorization='', *, local_transport=True):
         """Return an HTTP-style status, headers, and text response body."""
         queried_at_utc = _queried_at_utc()
         filters = _query_filters(query_string)
@@ -731,7 +744,12 @@ class MonitoringApplication:
                 {"Content-Type": "text/html; charset=utf-8"},
                 _render_detail(detail, queried_at_utc=queried_at_utc),
             )
-        if path == "/" or (path == "/admin" and self.token):
+        if path == '/admin':
+            denial = self._admin_denial(authorization, browser=True, local_transport=local_transport)
+            if denial:
+                status, extra_headers, message = denial
+                return status, {'Content-Type': 'text/plain; charset=utf-8'} | extra_headers, message
+        if path in ('/', '/admin'):
             admin = path == '/admin'
             runs = query_run_summaries(
                 self.database_url,
@@ -754,7 +772,7 @@ class MonitoringApplication:
                     definitions=definitions,
                     operator=self.operator.read() if self.operator else None,
                     admin=admin,
-                    admin_available=bool(self.token),
+                    admin_available=bool(self.admin_credential),
                     routes=self._local_routes(all_definitions),
                     local_runtime_ids=self.scheduler_runtime_ids,
                     local_system=self.execution_system,
@@ -796,19 +814,24 @@ class SpoolIngestion:
 
 def serve_monitoring(database_url, host="127.0.0.1", port=8080,
                      spools=(), ingest_interval=60, scheduler_state_dir=None, scheduler_runtime_ids=(),
-                     admin_token_file=None, execution_system=None, map_hosts=()):
+                     admin_token_file=None, execution_system=None, map_hosts=(), admin_password_file=None):
     """Serve live monitoring pages until interrupted."""
     ingestor = SpoolIngestion(database_url, spools, ingest_interval)
     ingestor.poll(startup=True)
     application = MonitoringApplication(database_url, scheduler_state_dir, scheduler_runtime_ids,
-                                        admin_token_file, execution_system, map_hosts)
+                                        admin_token_file, execution_system, map_hosts, admin_password_file)
 
     class RequestHandler(BaseHTTPRequestHandler):
+        def local_transport(self):
+            address = ip_address(self.client_address[0])
+            return (getattr(address, 'ipv4_mapped', None) or address).is_loopback
+
         def do_GET(self):
             request = urlsplit(self.path)
             self.respond(application.respond(
                 request.path,
                 request.query,
+                authorization=self.headers.get('Authorization', ''), local_transport=self.local_transport(),
             ))
 
         def do_POST(self):
@@ -820,7 +843,8 @@ def serve_monitoring(database_url, host="127.0.0.1", port=8080,
                     not length.isascii() or not length.isdecimal() or len(length) > 5 or int(length) > 4096):
                 self.respond(_json_response({'error': 'Expected a small JSON request body'}, status=400))
                 return
-            self.respond(application.operate(self.headers.get('Authorization', ''), self.rfile.read(int(length))))
+            self.respond(application.operate(self.headers.get('Authorization', ''), self.rfile.read(int(length)),
+                                             local_transport=self.local_transport()))
 
         def respond(self, response):
             status, headers, body = response
