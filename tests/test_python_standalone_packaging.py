@@ -256,6 +256,7 @@ def test_manifest_binds_tar_bytes_to_embedded_provenance(builder, tmp_path, monk
         "sftp", "ena", "local-publication-group", "durable-sftp-move", "size-only-transfers", "rsync-source-pull",
         "rsync-destination-push", "batched-rsync-publication", "concurrent-transfer-slots", "live-transfer-progress",
         "route-discovery-status", "publication-directory-775", "route-heartbeats", "admin-password-auth",
+        "independent-discovery-locks",
     ]
 
 

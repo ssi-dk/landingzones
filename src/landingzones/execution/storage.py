@@ -83,14 +83,40 @@ def _try_lock(path, mode):
 
 
 class StateStore:
-    def __init__(self, root, max_concurrent_transfers=1):
+    def __init__(self, root, max_concurrent_transfers=1, max_concurrent_discoveries=3):
         self.root = Path(root)
         self.limit = max_concurrent_transfers
+        self.discovery_limit = max_concurrent_discoveries
         self._locks = ContextVar('execution_locks', default=None)
 
     @property
     def execution_lock(self):
         return self._locks.get()
+
+    def _take_slot(self, stack, kind, connection, limit):
+        directory = self.root / f'{kind}-locks'
+        directory.mkdir(exist_ok=True, mode=0o700)
+        if directory.is_symlink():
+            raise ValueError(f'{kind.capitalize()} locks must reside in the runtime state directory')
+        route = hashlib.sha256(connection.encode()).hexdigest()
+        try:
+            route_handle = stack.enter_context(_try_lock(directory / f'route-{route}.lock', fcntl.LOCK_EX))
+        except BlockingIOError as exc:
+            raise TransferBusy(f'This route already has an active {kind} worker') from exc
+        for slot in range(1, limit + 1):
+            try:
+                handle = _try_lock(directory / f'slot-{slot}.lock', fcntl.LOCK_EX)
+            except BlockingIOError:
+                continue
+            return [route_handle, stack.enter_context(handle)]
+        raise TransferBusy(f'All configured {kind} slots are busy')
+
+    @contextmanager
+    def discovering(self, connection):
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with ExitStack() as stack:
+            self._take_slot(stack, 'discovery', connection, self.discovery_limit)
+            yield
 
     @contextmanager
     def locked(self, connection=None):
@@ -106,21 +132,7 @@ class StateStore:
             maintenance = take(self.root / 'execution.lock', fcntl.LOCK_SH if parallel else fcntl.LOCK_EX)
             locks = ExecutionLocks(maintenance)
             if parallel:
-                directory = self.root / 'transfer-locks'
-                directory.mkdir(exist_ok=True, mode=0o700)
-                if directory.is_symlink():
-                    raise ValueError('Transfer locks must reside in the runtime state directory')
-                route = hashlib.sha256(connection.encode()).hexdigest()
-                locks.handles.append(take(directory / ('route-' + route + '.lock'), fcntl.LOCK_EX))
-                for slot in range(1, self.limit + 1):
-                    try:
-                        handle = _try_lock(directory / f'slot-{slot}.lock', fcntl.LOCK_EX)
-                    except BlockingIOError:
-                        continue
-                    locks.handles.append(stack.enter_context(handle))
-                    break
-                else:
-                    raise TransferBusy('All configured transfer slots are busy')
+                locks.handles.extend(self._take_slot(stack, 'transfer', connection, self.limit))
             token = self._locks.set(locks)
             try:
                 yield self

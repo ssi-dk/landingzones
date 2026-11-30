@@ -49,12 +49,16 @@ def _matches_receipt(existing, plan):
 class Executor:
     def __init__(self, config_file):
         self.settings = load_settings(config_file)
-        self.store = StateStore(self.settings['state_dir'], self.settings['max_concurrent_transfers'])
+        self.store = StateStore(self.settings['state_dir'], self.settings['max_concurrent_transfers'],
+                                self.settings['max_concurrent_discoveries'])
         self.operator = OperatorState(self.store.root)
-        if self.store.root.exists():
-            for path in self.store.root.glob('*.json'):
-                if json.loads(path.read_text()).get('schema_version') != 2:
-                    raise ValueError('Legacy request state needs explicit migration; use a separate state directory')
+
+    @staticmethod
+    def _read_receipt(path):
+        state = json.loads(path.read_text())
+        if state.get('schema_version') != 2:
+            raise ValueError('Legacy request state needs explicit migration; use a separate state directory')
+        return state
 
     @staticmethod
     def _connection(request):
@@ -77,7 +81,7 @@ class Executor:
             if intake_source is not None:
                 endpoints.add(str(Path(local_root(intake_source)).parent))
             for path in sorted(self.store.root.glob('*.json')):
-                state = json.loads(path.read_text())
+                state = self._read_receipt(path)
                 if state['status'] not in ('completed', 'cancelled') and state['deliveries'][0]['flow_group'] == connection:
                     pending.append(state)
                     for work in self._work(state):
@@ -341,13 +345,42 @@ class Executor:
         if connection not in groups:
             raise ValueError('Unknown configured connection')
         step = groups[connection][0]
-        with self._route(connection, step=step) as pending:
-            interval = self.settings['transfer_heartbeats'].get(connection)
-            if interval is not None and not self.operator.admission(connection):
-                check_due_heartbeat(step, self.settings, self.store.execution_lock, interval)
-            return self._discover(step, pending)
+        if self.operator.admission(connection):
+            return {'connection': connection, 'results': [], 'status': 'completed', 'held': True}
 
-    def _discover(self, step, pending):
+        scan_error = None
+        scan = {}
+        candidates = {}
+        with self.store.discovering(connection):
+            try:
+                with Source(step, self.settings) as source:
+                    candidates = {payload: self._waiting_reason(source, payload) for payload in source.names()}
+                scan = {'scanned_at': now(), 'folders': len(candidates),
+                        'ready': sum(reason is None for reason in candidates.values())}
+            except (ValueError, OSError) as exc:
+                scan_error = exc
+
+        try:
+            with self._route(connection, step=step) as pending:
+                interval = self.settings['transfer_heartbeats'].get(connection)
+                if interval is not None and not self.operator.admission(connection):
+                    check_due_heartbeat(step, self.settings, self.store.execution_lock, interval)
+                result = self._discover(step, pending, candidates, scan_error)
+        except TransferBusy as exc:
+            if scan_error is not None:
+                raise scan_error from exc
+            result = {'connection': connection, 'results': [], 'status': 'deferred', 'reason': str(exc)}
+        return dict(result, scan=scan) if scan else result
+
+    @staticmethod
+    def _waiting_reason(source, payload):
+        if source.held(payload):
+            return HOLD_MARKER
+        if not source.ready(payload):
+            return 'producer readiness'
+        return None
+
+    def _discover(self, step, pending, candidates, scan_error):
         connection = step.flow_group
         results = []
         for state in pending:
@@ -356,29 +389,28 @@ class Executor:
             results.append(self._resume(state))
         if self.operator.admission(connection):
             return {'connection': connection, 'results': results, 'status': 'completed', 'held': True}
+        if scan_error is not None:
+            raise scan_error
         with Source(step, self.settings) as source:
-            candidates = source.names()
             resumed = {r['payload_name'] for r in results}
-            for payload in candidates:
+            for payload, waiting in candidates.items():
                 if self.operator.admission(connection):
                     break
                 if payload in resumed:
                     continue
-                if source.held(payload):
-                    results.append({'payload_name': payload, 'status': 'waiting', 'reason': HOLD_MARKER})
-                    continue
-                if not source.ready(payload):
-                    results.append({'payload_name': payload, 'status': 'waiting', 'reason': 'producer readiness'})
-                    continue
-                contents = source.inspect(payload)
-                fingerprint = version(contents)
-                label = source.label(payload)
-                archived = source.archived_label(payload) if label is None else None
-                identity = label.get('package_id', '') if isinstance(label, dict) else ''
-                token = json.dumps([step.record(), payload, fingerprint, identity], sort_keys=True)
-                request = {'idempotency_key': 'discovery:' + hashlib.sha256(token.encode()).hexdigest(),
-                           'payload_name': payload, 'connection': connection}
                 try:
+                    waiting = waiting or self._waiting_reason(source, payload)
+                    if waiting:
+                        results.append({'payload_name': payload, 'status': 'waiting', 'reason': waiting})
+                        continue
+                    contents = source.inspect(payload)
+                    fingerprint = version(contents)
+                    label = source.label(payload)
+                    archived = source.archived_label(payload) if label is None else None
+                    identity = label.get('package_id', '') if isinstance(label, dict) else ''
+                    token = json.dumps([step.record(), payload, fingerprint, identity], sort_keys=True)
+                    request = {'idempotency_key': 'discovery:' + hashlib.sha256(token.encode()).hexdigest(),
+                               'payload_name': payload, 'connection': connection}
                     results.append(self._submit(request, (contents, label, archived)))
                 except TransferBusy:
                     if self.operator.admission(connection):

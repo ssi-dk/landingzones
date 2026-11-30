@@ -104,7 +104,38 @@ def make_runtime(root):
     return path
 
 
-def test_discovery_runs_independent_routes_together_and_defers_conflict(tmp_path, monkeypatch):
+def test_discovery_slots_and_route_lock_are_separate_from_transfers(tmp_path):
+    store = StateStore(tmp_path, max_concurrent_transfers=1, max_concurrent_discoveries=2)
+    with store.locked('a'), store.discovering('a'), store.discovering('b'):
+        with pytest.raises(TransferBusy, match='active discovery worker'), store.discovering('a'):
+            pytest.fail('same route scanned twice')
+        with pytest.raises(TransferBusy, match='discovery slots'), store.discovering('c'):
+            pytest.fail('discovery oversubscribed')
+    with store.discovering('c'), store.locked():
+        pass
+
+
+def test_discovery_scans_while_receipts_are_under_maintenance(tmp_path, capsys):
+    root = tmp_path.resolve()
+    config = make_runtime(root)
+    executor = Executor(config)
+    args = ['--config', str(config), 'transfer', 'discover', '--connection', 'a']
+    state = root / 'state'
+    receipt = state / 'partial.json'
+    with executor.store.locked():
+        receipt.write_text('{')
+        assert main(args) == 75
+        report = json.loads(capsys.readouterr().out)
+        assert report['status'] == 'deferred'
+        assert report['scan']['folders'] == report['scan']['ready'] == 1
+        assert not (root / 'output-a' / 'package').exists()
+        assert list(state.glob('*.json')) == [receipt]
+        receipt.unlink()
+    assert main(args) == 0
+    assert (root / 'output-a' / 'package' / 'file').read_text() == 'a'
+
+
+def test_discovery_runs_independent_routes_together_and_defers_conflict(tmp_path, monkeypatch, capsys):
     root = tmp_path.resolve()
     config = make_runtime(root)
     ready = Barrier(3)
@@ -120,6 +151,7 @@ def test_discovery_runs_independent_routes_together_and_defers_conflict(tmp_path
         try:
             ready.wait(timeout=15)
             assert main(['--config',str(config),'transfer','discover','--connection','shared']) == 75
+            assert json.loads(capsys.readouterr().out)['scan']['ready'] == 1
         finally:
             release.set()
         assert all(task.result()['status'] == 'completed' for task in workers)
@@ -133,7 +165,9 @@ def test_discovery_runs_independent_routes_together_and_defers_conflict(tmp_path
 def test_limit_validation(tmp_path):
     path = make_runtime(tmp_path.resolve())
     settings = yaml.safe_load(path.read_text())
-    for limit in (0, -1, True, '5', 1.5, 65):
-        path.write_text(yaml.safe_dump(dict(settings, max_concurrent_transfers=limit)))
-        with pytest.raises(ValueError, match='max_concurrent_transfers'):
-            load_settings(path)
+    assert load_settings(path)['max_concurrent_discoveries'] == 3
+    for key in ('max_concurrent_transfers', 'max_concurrent_discoveries'):
+        for limit in (0, -1, True, '5', 1.5, 65):
+            path.write_text(yaml.safe_dump(dict(settings, **{key: limit})))
+            with pytest.raises(ValueError, match=key):
+                load_settings(path)

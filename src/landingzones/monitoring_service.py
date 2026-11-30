@@ -330,9 +330,14 @@ def _scheduler_section(status):
         heading = 'Scheduler held'
     else:
         heading = 'Scheduler enabled'
+    discoveries = status.get('max_concurrent_discoveries')
+    workers = (f'{status["running_routes"]} active route workers · '
+               f'{discoveries} discovery slots · {status["max_concurrent_transfers"]} transfer slots'
+               if discoveries is not None else
+               f'{status["running_routes"]} of {status["max_concurrent_transfers"]} slots in use at observation')
     overview = (f'<p><strong>{heading}</strong> · {escape(status["runtime_id"])} · '
                 f'Last observed {stamp}</p><p class="muted">'
-                f'{status["running_routes"]} of {status["max_concurrent_transfers"]} slots in use at observation · '
+                f'{workers} · '
                 f'Discovery interval {status["discovery_interval_seconds"]}s</p>')
     rows = []
     for route in status['routes']:

@@ -63,6 +63,15 @@ when their last owner exits. Maintenance takes `state/execution.lock`
 exclusively to drain all workers. A busy transfer CLI returns exit code 75
 without recording a failed attempt. Change the limit on a drained runtime.
 
+**Concurrent discovery.** Set `max_concurrent_discoveries` to 1–64 scans per
+runtime. The default is 3. Discovery has separate numbered slots and route
+locks in `state/discovery-locks/`. A scan lists source folders and checks
+readiness and pickup holds. It releases its slot before trying to acquire
+transfer locks. While receipt maintenance or transfer contention defers
+admission, a completed scan reports its timestamp and folder counts. Only
+the transfer phase reads or writes receipts, checks package contents and
+transfers data. It rechecks readiness before admitting a package.
+
 **Future database coordination.** A shared database could let participating
 publishers claim the destination and final package name with a unique constraint.
 Retain the request and publication phase with the claim so another worker can

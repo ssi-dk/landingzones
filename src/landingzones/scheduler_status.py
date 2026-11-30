@@ -102,6 +102,7 @@ def _snapshot(report, runtimes, now):
     return dict(schema_version=1, runtime_id=runtime, observed_at_utc=report['observed_at_utc'],
                 observation=observation, enabled=enabled, dispatcher_pid=dispatcher,
                 max_concurrent_transfers=_positive(report['max_concurrent_transfers']),
+                max_concurrent_discoveries=_positive(report.get('max_concurrent_discoveries'), nullable=True),
                 discovery_interval_seconds=_positive(report['discovery_interval_seconds']),
                 running_routes=active, routes=routes)
 

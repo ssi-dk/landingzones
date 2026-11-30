@@ -698,6 +698,8 @@ def handle_transfer(args, extra_args):
         else:
             result = executor.resume(args.request_id, args.retry_parked)
         print(json.dumps(result, indent=2, sort_keys=True))
+        if args.transfer_action == 'discover' and result['status'] == 'deferred':
+            return 75
         return 0 if args.transfer_action in ('preflight', 'status') or result['status'] == 'completed' else 1
     except TransferBusy as exc:
         print(str(exc), file=sys.stderr)
