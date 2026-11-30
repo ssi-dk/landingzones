@@ -40,7 +40,7 @@ jobs:
         working-directory: .
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Pixi
         if: matrix.architecture == 'x86_64'
@@ -56,7 +56,7 @@ jobs:
 
       - name: Set up Python for ARM packaging
         if: matrix.architecture == 'aarch64'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -118,7 +118,7 @@ jobs:
         run: sha256sum --check "landingzones-standalone-linux-$BUNDLE_ARCHITECTURE.tar.gz.sha256"
 
       - name: Upload standalone bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: landingzones-standalone-linux-${{ matrix.architecture }}-${{ github.sha }}
           path: |
@@ -136,7 +136,7 @@ jobs:
       contents: write
     steps:
       - name: Download this run's completed bundles
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           pattern: landingzones-standalone-linux-*-${{ github.sha }}
           path: packaging/dist
