@@ -144,7 +144,7 @@ def execute(operation, request):
         label_name = request.get('label_name', LABEL)
         if label_name not in (LABEL, ARCHIVED_LABEL):
             raise ValueError('Unsupported publication label name')
-        if mode not in (0o770, 0o2770):
+        if mode not in (0o770, 0o775, 0o2770, 0o2775):
             raise ValueError('Unsupported publication directory mode')
         with opened(parent, '.landingzones-staging-' + name, DIRECTORY) as private:
             st = os.fstat(private)

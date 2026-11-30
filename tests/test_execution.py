@@ -142,7 +142,7 @@ def test_hold_route_and_cancel_request_before_publication(setup, monkeypatch):
     assert executor.resume(cancelled['request_id'])['status'] == 'completed'
 
 
-@pytest.mark.parametrize('directory_mode', ['', '2770'])
+@pytest.mark.parametrize('directory_mode', ['', '2770', '0775', '2775'])
 def test_ready_on_discovery_publishes_the_configured_group_before_handoff(setup, directory_mode):
     root, payload, rows, write, config, _ = setup
     (payload / '.ready').unlink()
@@ -161,6 +161,22 @@ def test_ready_on_discovery_publishes_the_configured_group_before_handoff(setup,
         assert stat.S_IMODE(path.stat().st_mode) == (int(directory_mode or '0770', 8) if path.is_dir() else 0o660)
     assert (published / LABEL).is_file()
     assert executor.discover('a')['results'] == []
+
+
+def test_local_directory_mode_uses_destination_group_without_changing_file_policy(setup):
+    root, payload, rows, write, config, request = setup
+    rows[0].update(publication_directory_mode='0775')
+    write()
+    probe = root / 'a' / 'mode-probe'
+    probe.touch()
+    file_mode = stat.S_IMODE(probe.stat().st_mode)
+    assert Executor(config).submit(request)['status'] == 'completed'
+    published = root / 'a' / payload.name
+    for path in (published, published / 'empty-directory'):
+        assert path.stat().st_gid == probe.stat().st_gid
+        assert stat.S_IMODE(path.stat().st_mode) == 0o775
+    assert stat.S_IMODE((published / 'data.txt').stat().st_mode) == file_mode
+    assert stat.S_IMODE((root / '.landingzones-staging-a').stat().st_mode) & 0o077 == 0
 
 
 def test_move_keeps_source_when_publication_permissions_cannot_be_applied(setup, monkeypatch):
@@ -749,20 +765,21 @@ def openssh_pipe(monkeypatch):
     monkeypatch.setattr(SFTPAdapter, '__exit__', lambda self, *args: self.stack.close())
 
 
-def test_sftp_copy_publishes_inheritable_directories_and_keeps_source(setup, openssh_pipe):
+@pytest.mark.parametrize('directory_mode', ['2770', '2775'])
+def test_sftp_copy_publishes_inheritable_directories_and_keeps_source(setup, openssh_pipe, directory_mode):
     root, payload, rows, write, config, request = setup
     gid = (root / 'a').stat().st_gid
     (payload / 'empty-directory' / 'nested.txt').write_text('nested')
     rows[0].update(destination='sftp://receiver@example.invalid' + str(root / 'a'),
                    adapter='sftp', credential_ref='test', publication_group=grp.getgrgid(gid).gr_name,
-                   publication_directory_mode='2770')
+                   publication_directory_mode=directory_mode)
     write()
     credentials(config)
     assert Executor(config).submit(request)['status'] == 'completed'
     published = root / 'a' / payload.name
     for path in (published, *published.rglob('*')):
         assert path.stat().st_gid == gid
-        assert stat.S_IMODE(path.stat().st_mode) == (0o2770 if path.is_dir() else 0o660)
+        assert stat.S_IMODE(path.stat().st_mode) == (int(directory_mode, 8) if path.is_dir() else 0o660)
     assert payload.is_dir()
     assert stat.S_IMODE((root / '.landingzones-staging-a').stat().st_mode) & 0o077 == 0
 
@@ -787,11 +804,12 @@ def test_remote_move_receipt_precedes_source_cleanup(setup, openssh_pipe, monkey
         local_rsync_shell(root, monkeypatch)
     gid = (root / 'a').stat().st_gid
     group = grp.getgrgid(gid).gr_name
+    directory_mode = '0775' if fault == 'none' else '2770'
     rows[0].update(destination='sftp://receiver@example.invalid' + str(root / 'a'),
                    adapter=transfer_adapter, operation='move', credential_ref='test',
                    verification='size' if transfer_adapter == 'rsync' else 'checksum',
                    publication_group='missing-group' if fault == 'wrong_group' else group,
-                   publication_directory_mode='2770')
+                   publication_directory_mode=directory_mode)
     write()
     credentials(config)
     published = root / 'a' / payload.name
@@ -822,7 +840,7 @@ def test_remote_move_receipt_precedes_source_cleanup(setup, openssh_pipe, monkey
         return
     assert result['status'] == 'completed' and not payload.exists()
     assert (published / 'data.txt').read_text() == 'accepted data'
-    assert all(p.stat().st_gid == gid and stat.S_IMODE(p.stat().st_mode) == (0o2770 if p.is_dir() else 0o660)
+    assert all(p.stat().st_gid == gid and stat.S_IMODE(p.stat().st_mode) == (int(directory_mode, 8) if p.is_dir() else 0o660)
                for p in (published, *published.rglob('*')))
     assert step(result)['published'] and step(result)['cleaned']
 

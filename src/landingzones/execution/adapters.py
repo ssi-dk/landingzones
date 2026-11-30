@@ -171,10 +171,16 @@ class LocalAdapter:
         return manifest(local_root(os.path.normpath(str(self.root / relative))), self.step.verification)
 
     def prepare_publication(self, relative, accepted, label_name=LABEL):
-        if self.publication_gid is None:
+        if not self.step.applies_publication_permissions:
             return
+        gid = self.publication_gid
         stage = Path(local_root(os.path.normpath(str(self.root / relative))))
-        entries = {**accepted, label_name: {'kind': 'file'}, '': {'kind': 'directory'}}
+        if gid is None:
+            gid = self.root.stat().st_gid
+            entries = {name: item for name, item in accepted.items() if item['kind'] == 'directory'}
+        else:
+            entries = {**accepted, label_name: {'kind': 'file'}}
+        entries[''] = {'kind': 'directory'}
         for name, item in entries.items():
             path = stage / name
             flags = os.O_RDONLY | os.O_NOFOLLOW
@@ -187,14 +193,14 @@ class LocalAdapter:
                 if not (stat.S_ISDIR(before.st_mode) if directory else stat.S_ISREG(before.st_mode)):
                     raise ValueError('Unexpected publication entry type')
                 mode = self.step.publication_mode_for(directory)
-                group_changed = before.st_gid != self.publication_gid
+                group_changed = before.st_gid != gid
                 if group_changed:
-                    os.fchown(fd, -1, self.publication_gid)
+                    os.fchown(fd, -1, gid)
                 mode_changed = stat.S_IMODE(os.fstat(fd).st_mode) != mode
                 if mode_changed:
                     os.fchmod(fd, mode)
                 after = os.fstat(fd)
-                if after.st_gid != self.publication_gid or stat.S_IMODE(after.st_mode) != mode:
+                if after.st_gid != gid or stat.S_IMODE(after.st_mode) != mode:
                     raise PermissionError('Publication group or permissions could not be set')
                 if group_changed or mode_changed:
                     os.fsync(fd)

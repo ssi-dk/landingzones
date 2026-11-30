@@ -49,6 +49,10 @@ class Step:
     def sftp_publication(self):
         return self.adapter == 'sftp' or self.rsync_destination_push
 
+    @property
+    def applies_publication_permissions(self):
+        return bool(self.publication_group or self.publication_directory_mode)
+
     def publication_mode_for(self, directory):
         return int(self.publication_directory_mode or '0770', 8) if directory else 0o660
 
@@ -221,9 +225,11 @@ def load_steps(settings, *, validate_credentials=True):
                 raise ValueError('Only destination_exists=fail is supported')
             if step.admission_policy not in ('strict', 'relabel'):
                 raise ValueError('Unsupported admission policy')
-            if step.publication_directory_mode and (not step.publication_group or
-                                                    step.publication_directory_mode not in ('0770', '2770')):
-                raise ValueError('publication_directory_mode requires a publication group and mode 0770 or 2770')
+            if step.publication_directory_mode:
+                if step.publication_directory_mode not in ('0770', '0775', '2770', '2775'):
+                    raise ValueError('publication_directory_mode must be 0770, 0775, 2770 or 2775')
+                if not step.publication_group and (step.adapter not in ('local', 'rsync') or '://' in step.destination):
+                    raise ValueError('publication_directory_mode without a publication group requires a local destination')
             if step.readiness_policy not in ('producer_marker', 'managed_ready'):
                 raise ValueError('Unsupported readiness policy; archive routes must remain legacy')
             if step.publication_group and (step.adapter not in ('local', 'rsync', 'sftp') or step.destination.startswith('ssh://')

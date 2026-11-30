@@ -495,7 +495,7 @@ class Executor:
                 work['itinerary_status'] = ('unspecified' if not itinerary else
                     'on_plan' if observed == itinerary[:len(observed)] else 'discrepancy')
                 transport.write_label(stage, label)
-                if step.publication_group and not step.sftp_publication:
+                if step.applies_publication_permissions and not step.sftp_publication:
                     transport.prepare_publication(stage, state['manifest'])
                 work['output_label'] = label
                 if cache.exists():
@@ -514,7 +514,7 @@ class Executor:
                 stage = transport.stage_name(work['step_id'])
                 if not matches(transport.inspect(stage), state['manifest'], step.verification):
                     raise ValueError('Staging changed; cleanup refused')
-                if step.publication_group:
+                if step.applies_publication_permissions:
                     transport.prepare_publication(stage, state['manifest'])
                 if hasattr(transport, 'check_move_publication'):
                     transport.check_move_publication(stage, payload)
@@ -543,7 +543,7 @@ class Executor:
                     else:
                         if not matches(transport.inspect(stage), state['manifest'], step.verification):
                             raise ValueError('Staging changed; publication refused')
-                        if step.publication_group or remote_move:
+                        if step.applies_publication_permissions or remote_move:
                             if step.archive_handoff_label:
                                 transport.prepare_publication(stage, state['manifest'], label_name)
                             else:
