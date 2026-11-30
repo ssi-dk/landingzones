@@ -46,7 +46,7 @@ class Step:
         return self.rsync_destination_push and bool(self.publication_group or self.operation == 'move')
 
     @property
-    def sftp_publication(self):
+    def durable_remote_publication(self):
         return self.adapter == 'sftp' or self.rsync_destination_push
 
     @property
@@ -263,16 +263,16 @@ def load_steps(settings, *, validate_credentials=True):
                 step = replace(step, source=resolve_local_endpoint(step.source, settings.get('local_path_base')))
             if step.adapter == 'ena':
                 pass  # ENA URL validation is lazy and belongs to the selected adapter.
-            elif step.sftp_publication or step.destination.startswith('ssh://'):
-                remote_url(step.destination, 'sftp' if step.sftp_publication else 'ssh')
+            elif step.durable_remote_publication or step.destination.startswith('ssh://'):
+                remote_url(step.destination, 'sftp' if step.durable_remote_publication else 'ssh')
                 if step.rsync_destination_push and '://' in step.source:
                     raise ValueError('An rsync push requires a local source')
                 if step.adapter not in ('sftp', 'rsync'):
                     raise ValueError('Remote destination requires sftp or rsync')
             else:
                 step = replace(step, destination=resolve_local_endpoint(step.destination, settings.get('local_path_base')))
-            if validate_credentials and (step.sftp_publication or step.destination.startswith('ssh://')) and step.credential_ref not in settings.get('credentials', {}):
-                raise ValueError('Missing SFTP credential reference')
+            if validate_credentials and (step.durable_remote_publication or step.destination.startswith('ssh://')) and step.credential_ref not in settings.get('credentials', {}):
+                raise ValueError('Missing destination credential reference')
             selected.append(step)
     if heartbeat_routes:
         raise ValueError('Unknown transfer heartbeat connections: ' + ', '.join(sorted(heartbeat_routes)))

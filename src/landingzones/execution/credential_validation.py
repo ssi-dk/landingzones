@@ -100,8 +100,11 @@ def _sftp_directory(step, settings, endpoint):
     with SFTPAdapter(probe, settings) as transport:
         # __enter__ validates authentication, pinned host key and directory type.
         transport.sftp.listdir_attr(transport.root)
-        if step.rsync_destination_push and step.publication_group:
-            transport.receiving_gid()
+
+
+def _ssh_directory(step, settings, endpoint):
+    with RemoteRsyncAdapter(replace(step, destination=endpoint), settings) as transport:
+        transport.filesystem.listdir_attr(transport.root)
 
 
 def _rsync_version(command):
@@ -143,7 +146,8 @@ def _endpoint(checks, step, settings, config_dir, direction):
                lambda: _local_directory(endpoint))
         checks[-1]['credential_check'] = 'not_required'
         return
-    transport = 'ena_ftps' if is_ena else 'sftp'
+    uses_rsync = step.adapter == 'rsync' and (direction == 'destination' or step.rsync_source_pull)
+    transport = 'ena_ftps' if is_ena else 'rsync_ssh' if uses_rsync else 'sftp'
     valid, resolved = _check(
         checks, direction, 'credential_configuration', transport, step.credential_ref,
         lambda: _credential_settings(settings, config_dir, step.credential_ref,
@@ -154,18 +158,17 @@ def _endpoint(checks, step, settings, config_dir, direction):
     if is_ena:
         _check(checks, direction, 'authentication_and_root_listing', transport,
                step.credential_ref, lambda: _ena_directory(step, resolved))
-    else:
-        phase = ('authentication_host_key_root_listing_and_publication_group'
-                 if step.rsync_destination_push and step.publication_group
-                 else 'authentication_host_key_and_root_listing')
-        _check(checks, direction, phase, transport,
-               step.credential_ref, lambda: _sftp_directory(step, resolved, endpoint))
-        if step.adapter == 'rsync' and (direction == 'destination' or step.rsync_source_pull):
-            _check(checks, direction, 'ssh_authentication_and_rsync_capability', 'rsync_ssh',
-                   step.credential_ref, lambda: _remote_rsync(step, resolved, endpoint))
+    elif uses_rsync:
+        _check(checks, direction, 'ssh_filesystem_capability', transport,
+               step.credential_ref, lambda: _ssh_directory(step, resolved, endpoint))
+        _check(checks, direction, 'ssh_authentication_and_rsync_capability', transport,
+               step.credential_ref, lambda: _remote_rsync(step, resolved, endpoint))
         if step.batched_publication and direction == 'destination':
-            _check(checks, direction, 'batched_publication_capability', 'rsync_ssh', step.credential_ref,
+            _check(checks, direction, 'batched_publication_capability', transport, step.credential_ref,
                    lambda: RemoteRsyncAdapter(step, resolved).receiver_publication('probe'))
+    else:
+        _check(checks, direction, 'authentication_host_key_and_root_listing', transport,
+               step.credential_ref, lambda: _sftp_directory(step, resolved, endpoint))
 
 
 def validate_credentials(config_path, connection=None):

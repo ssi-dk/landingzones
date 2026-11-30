@@ -55,7 +55,7 @@ def config(tmp_path):
 
 @pytest.fixture
 def remote(monkeypatch):
-    calls, processes, failures = [], [], {}
+    calls, processes, failures, ssh_filesystem = [], [], {}, []
 
     class SFTP:
         def __init__(self, step, settings):
@@ -73,11 +73,6 @@ def remote(monkeypatch):
         def __exit__(self, *args):
             calls.append(('close', self.step.destination))
 
-        def receiving_gid(self):
-            calls.append(('group', self.step.publication_group))
-            if self.step.publication_group != 'receivers':
-                raise ValueError('wrong receiver group')
-
         def listdir_attr(self, root):
             assert root == self.root
             calls.append(('list', root))
@@ -86,12 +81,19 @@ def remote(monkeypatch):
     def run(argv, **options):
         processes.append((argv, options))
         if argv[0] == 'ssh' and argv[-1].endswith(' probe'):
-            return SimpleNamespace(stdout=json.dumps(dict(protocol=1, operation='probe', status='passed')))
+            result = dict(protocol=1, operation='probe', status='passed')
+            if json.loads(options['input'])['group'] == 'wrong':
+                result.update(status='refused', error='Wrong receiver group')
+            return SimpleNamespace(stdout=json.dumps(result))
         return SimpleNamespace(stdout='rsync  version 3.2.7  protocol version 31\n')
 
+    def check_filesystem(step, settings, endpoint):
+        ssh_filesystem.append(endpoint)
+
     monkeypatch.setattr(validation, 'SFTPAdapter', SFTP)
+    monkeypatch.setattr(validation, '_ssh_directory', check_filesystem)
     monkeypatch.setattr(validation.subprocess, 'run', run)
-    return SimpleNamespace(calls=calls, processes=processes, failures=failures)
+    return SimpleNamespace(calls=calls, processes=processes, failures=failures, ssh_filesystem=ssh_filesystem)
 
 
 def credentials(*names):
@@ -196,8 +198,9 @@ def test_rsync_checks_product_openssh_options_remote_capability_and_local_binary
         assert any(item['phase'] == 'batched_publication_capability' and item['status'] == 'passed'
                    for item in report['connections'][0]['checks'])
     assert remote.processes[-1][0] == ['rsync', '--version']
-    assert len([item for item in remote.calls if item[0] == 'enter']) == 1
-    assert (('group', 'receivers') in remote.calls) == (scheme == 'sftp')
+    assert remote.ssh_filesystem == [row[direction]] and not remote.calls
+    assert any(item['phase'] == 'ssh_filesystem_capability' and item['status'] == 'passed'
+               for item in report['connections'][0]['checks'])
 
 
 def test_rsync_push_fails_preflight_on_wrong_receiver_group(config, remote):
@@ -205,10 +208,10 @@ def test_rsync_push_fails_preflight_on_wrong_receiver_group(config, remote):
                      destination='sftp://writer@remote.invalid/root')
     report = validation.validate_credentials(config.write([row], credentials('one')))
     failed, = failed_checks(report)
-    assert failed['phase'] == 'authentication_host_key_root_listing_and_publication_group'
+    assert failed['phase'] == 'batched_publication_capability'
 
 
-def test_rsync_does_not_confuse_sftp_success_with_shell_or_binary_success(config, remote, monkeypatch):
+def test_rsync_does_not_confuse_filesystem_success_with_shell_or_binary_success(config, remote, monkeypatch):
     row = config.row('rsync', adapter='rsync', destination='ssh://writer@remote.invalid/root', credential_ref='one')
 
     def denied(argv, **kwargs):

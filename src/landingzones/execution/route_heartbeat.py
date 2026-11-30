@@ -39,7 +39,7 @@ class ProbeLocation:
     def create(self):
         if self.transport:
             self.transport.check_path(self.transport.root)
-            self.transport.sftp.mkdir(self.path, mode=0o700)
+            self.transport.filesystem.mkdir(self.path, mode=0o700)
         else:
             self.path.mkdir(mode=0o700)
         self._check_directory()
@@ -58,22 +58,17 @@ class ProbeLocation:
 
     def write(self, payload):
         if self.transport:
-            with self.transport.sftp.open(self.file, 'x+b') as stream:
-                stream.write(payload)
+            self.transport.write_file(self.file, payload, exclusive=True)
         else:
             with open(self.file, 'xb') as stream:
                 stream.write(payload)
 
     def read(self, size):
         if self.transport:
-            info = self.transport.check_path(self.file)
-            open_file = self.transport.sftp.open
-        else:
-            info = Path(self.file).lstat()
-            open_file = open
-        if not stat.S_ISREG(info.st_mode):
+            return self.transport.read_file(self.file, limit=size + 1)
+        if not stat.S_ISREG(Path(self.file).lstat().st_mode):
             raise ValueError('Heartbeat result is not a regular file')
-        with open_file(self.file, 'rb') as stream:
+        with open(self.file, 'rb') as stream:
             return stream.read(size + 1)
 
     def cleanup(self):
@@ -87,8 +82,8 @@ class ProbeLocation:
             if self.transport.exists(f'{self.name}/{FILE_NAME}'):
                 if not stat.S_ISREG(self.transport.check_path(self.file).st_mode):
                     raise ValueError('Unexpected entry in heartbeat directory')
-                self.transport.sftp.remove(self.file)
-            self.transport.sftp.rmdir(self.path)
+                self.transport.filesystem.remove(self.file)
+            self.transport.filesystem.rmdir(self.path)
         else:
             file = Path(self.file)
             try:

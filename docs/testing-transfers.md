@@ -88,9 +88,9 @@ python3 tests/container_lab/lab.py python-transfers --connection rsync_copy
 
 The local copy/move cases test the executor against a real Linux filesystem
 without a remote transport. `permissions` checks that accounts cannot list or
-write unrelated directories. The rsync case tests the application's rsync adapter in that prepared
-environment; it is not a test of rsync's protocol implementation. This adapter
-also uses SFTP for destination inspection and publication.
+write unrelated directories. The rsync case exercises the application's adapter
+with the prepared endpoint. Rsync sends payload bytes over SSH, and a Python
+helper over SSH inspects and publishes packages.
 
 The existing `python3 tests/container_lab/lab.py run` remains the combined
 legacy sequencing scenario, including archive preparation/extraction, expected

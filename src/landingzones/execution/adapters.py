@@ -1,5 +1,6 @@
 """Transport operations; lifecycle decisions belong to the executor."""
 from contextlib import contextmanager
+import base64
 import errno
 import ctypes
 import grp
@@ -20,6 +21,7 @@ from urllib.parse import urlsplit
 from .progress import rsync_progress
 from .model import local_root
 from .package import ARCHIVED_LABEL, LABEL, PACKAGE_FILES, is_metadata, size_inventory
+from .ssh_filesystem import SSHFilesystem
 
 
 def digest(handle):
@@ -306,6 +308,10 @@ class SFTPAdapter:
         self.client = None
         self.sftp = None
 
+    @property
+    def filesystem(self):
+        return self.sftp
+
     def __enter__(self):
         try:
             import paramiko
@@ -355,6 +361,20 @@ class SFTPAdapter:
                 raise ValueError('Remote symlink path refused')
         return attributes
 
+    def read_file(self, path, limit=None):
+        if not stat.S_ISREG(self.check_path(path).st_mode):
+            raise ValueError('Expected a regular file')
+        with self.sftp.open(path, 'rb') as handle:
+            return handle.read() if limit is None else handle.read(limit)
+
+    def write_file(self, path, data, exclusive=False):
+        with self.sftp.open(path, 'x+b' if exclusive else 'wb') as handle:
+            handle.write(data)
+
+    def file_digest(self, path):
+        with self.sftp.open(path, 'rb') as handle:
+            return digest(handle)
+
     def path(self, relative):
         return self.root.rstrip('/') + '/' + relative
 
@@ -374,7 +394,7 @@ class SFTPAdapter:
         result = {}
 
         def walk(path, prefix=''):
-            for entry in self.sftp.listdir_attr(path):
+            for entry in self.filesystem.listdir_attr(path):
                 if entry.filename in ('.', '..') or '/' in entry.filename or any(c in entry.filename for c in '\0\n\r'):
                     raise ValueError('Unsafe remote entry name')
                 key = prefix + entry.filename
@@ -391,8 +411,7 @@ class SFTPAdapter:
                 elif stat.S_ISREG(entry.st_mode):
                     record = {'kind': 'file', 'size': entry.st_size}
                     if self.step.verification == 'checksum':
-                        with self.sftp.open(child, 'rb') as handle:
-                            record['sha256'] = digest(handle)
+                        record['sha256'] = self.file_digest(child)
                     result[key] = record
                 else:
                     raise ValueError('Remote special file refused')
@@ -406,22 +425,20 @@ class SFTPAdapter:
         return '../.landingzones-staging-' + self.root.rsplit('/', 1)[-1] + '/' + token
 
     def write_label(self, relative, label):
-        import json
-        with self.sftp.open(self.path(relative) + '/' + LABEL, 'w') as handle:
-            handle.write(json.dumps(label, sort_keys=True))
+        self.write_file(self.path(relative) + '/' + LABEL, json.dumps(label, sort_keys=True).encode())
 
     def archive_label(self, relative):
         active = relative + '/' + LABEL
         archived = relative + '/' + ARCHIVED_LABEL
         if self.exists(active):
-            self.sftp.rename(self.path(active), self.path(archived))
+            self.filesystem.rename(self.path(active), self.path(archived))
         if not stat.S_ISREG(self.check_path(self.path(archived)).st_mode):
             raise ValueError('Archived package label is missing or invalid')
 
     def mkdir(self, relative):
         path = self.path(relative)
         try:
-            self.sftp.mkdir(path, mode=0o700)
+            self.filesystem.mkdir(path, mode=0o700)
         except IOError:
             if not stat.S_ISDIR(self.check_path(path).st_mode):
                 raise
@@ -513,11 +530,52 @@ class SFTPAdapter:
         if self.exists(final):
             raise FileExistsError('Destination already exists')
         # Standard SFTP rename refuses an existing target (not posix_rename).
-        self.sftp.rename(self.path(relative), self.path(final))
+        self.filesystem.rename(self.path(relative), self.path(final))
 
 
 class RemoteRsyncAdapter(SFTPAdapter):
-    """Rsync over SSH for bytes; SFTP for inspection and non-overwriting rename."""
+    """Rsync for payloads and an SSH helper for filesystem operations."""
+
+    @property
+    def filesystem(self):
+        return self._filesystem
+
+    def __enter__(self):
+        helper = Path(__file__).with_name('ssh_filesystem.py').read_text()
+        command = shlex.join(['python3', '-I', '-S', '-u', '-c', helper, self.root])
+        process = subprocess.Popen(self.pinned_ssh_command() + [
+            '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3', '--',
+            self.target.username + '@' + self.target.hostname, command,
+        ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self._filesystem = SSHFilesystem(process)
+        try:
+            if not stat.S_ISDIR(self.check_path(self.root).st_mode):
+                raise ValueError('Remote root must be a directory')
+        except BaseException:
+            self._filesystem.close()
+            raise
+        return self
+
+    def __exit__(self, *args):
+        self._filesystem.close()
+
+    def check_path(self, path):
+        info = self.filesystem.lstat(path)
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError('Remote symlink path refused')
+        return info
+
+    def read_file(self, path, limit=None):
+        return base64.b64decode(self.filesystem.request('read', path, limit=limit))
+
+    def write_file(self, path, data, exclusive=False):
+        self.filesystem.request('write', path, data=base64.b64encode(data).decode('ascii'), exclusive=exclusive)
+
+    def file_digest(self, path):
+        return self.filesystem.request('digest', path)
+
+    def sync_directory(self, path):
+        self.filesystem.request('sync', path)
     def ssh_command(self):
         return ['ssh', '-p', str(self.target.port or 22),
                '-i', self.credentials['private_key_file'],
@@ -605,11 +663,11 @@ class RemoteRsyncAdapter(SFTPAdapter):
         self.copy_manifest(str(source) + '/', self.remote_directory(relative),
                            scratch_path, accepted, execution_lock)
         # A previous interrupted receiver can leave its temporary file here.
-        for entry in self.sftp.listdir_attr(scratch_path):
+        for entry in self.filesystem.listdir_attr(scratch_path):
             if not stat.S_ISREG(entry.st_mode) or '/' in entry.filename:
                 raise ValueError('Unexpected entry in private rsync scratch directory')
-            self.sftp.remove(scratch_path + '/' + entry.filename)
-        self.sftp.rmdir(scratch_path)
+            self.filesystem.remove(scratch_path + '/' + entry.filename)
+        self.filesystem.rmdir(scratch_path)
 
     def copy_manifest(self, source, destination, scratch, accepted, execution_lock):
         # --files-from implies --dirs and disables recursive descent. Only admitted
@@ -651,7 +709,7 @@ class RemoteRsyncAdapter(SFTPAdapter):
         self.prepare_stage(relative)
         remote = self.remote_directory(relative)
         subprocess.run(['rsync', '-r', '--delete', '--protect-args', *('--exclude=/' + item for item in PACKAGE_FILES), '--exclude=/.landing_zones/',
-                        '-e', shlex.join(self.ssh_command()), '--', str(source) + '/', remote],
+                        '-e', shlex.join(self.pinned_ssh_command()), '--', str(source) + '/', remote],
                        check=True, capture_output=True, text=True, timeout=3600,
                        pass_fds=self.execution_lock.pass_fds if getattr(self, 'execution_lock', None) else ())
 

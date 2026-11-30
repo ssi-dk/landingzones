@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import stat
 
-from .adapters import RemoteRsyncAdapter, SFTPAdapter, manifest, cleanup, digest
+from .adapters import RemoteRsyncAdapter, SFTPAdapter, manifest, cleanup
 from .model import local_root, name
 from .package import ARCHIVED_LABEL, HOLD_MARKER, LABEL
 
@@ -29,7 +29,7 @@ class Source:
 
     def names(self):
         if self.remote:
-            return sorted(name(e.filename) for e in self.transport.sftp.listdir_attr(self.transport.root)
+            return sorted(name(e.filename) for e in self.transport.filesystem.listdir_attr(self.transport.root)
                           if stat.S_ISDIR(e.st_mode) and not e.filename.startswith('.'))
         return sorted(name(p.name) for p in self.root.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith('.'))
 
@@ -69,10 +69,7 @@ class Source:
         if self.remote:
             if not self.transport.exists(relative):
                 return None
-            if not stat.S_ISREG(self.transport.check_path(self.transport.path(relative)).st_mode):
-                raise ValueError('Label must be a regular file')
-            with self.transport.sftp.open(self.transport.path(relative), 'rb') as handle:
-                return handle.read().decode('utf-8')
+            return self.transport.read_file(self.transport.path(relative)).decode('utf-8')
         path = self.root / relative
         local_root(str(path.parent))
         if path.is_symlink():
@@ -131,28 +128,27 @@ class Source:
         for key in sorted(remaining, key=lambda x: (x.count('/'), x), reverse=True):
             path = t.path(payload + '/' + key)
             if remaining[key]['kind'] == 'directory':
-                t.sftp.rmdir(path)
+                t.filesystem.rmdir(path)
                 continue
             if self.step.verification == 'checksum':
-                with t.sftp.open(path, 'rb') as handle:
-                    if digest(handle) != accepted[key]['sha256']:
-                        raise ValueError('Source changed during cleanup')
+                if t.file_digest(path) != accepted[key]['sha256']:
+                    raise ValueError('Source changed during cleanup')
             else:
                 attributes = t.check_path(path)
                 if not stat.S_ISREG(attributes.st_mode) or attributes.st_size != accepted[key]['size']:
                     raise ValueError('Source changed during cleanup')
-            t.sftp.remove(path)
+            t.filesystem.remove(path)
         def remove_metadata(relative):
             attributes = t.check_path(t.path(relative))
             if stat.S_ISDIR(attributes.st_mode):
-                for child in t.sftp.listdir_attr(t.path(relative)):
+                for child in t.filesystem.listdir_attr(t.path(relative)):
                     remove_metadata(relative + '/' + child.filename)
-                t.sftp.rmdir(t.path(relative))
+                t.filesystem.rmdir(t.path(relative))
             elif stat.S_ISREG(attributes.st_mode):
-                t.sftp.remove(t.path(relative))
+                t.filesystem.remove(t.path(relative))
             else:
                 raise ValueError('Special metadata file refused')
         for key in (LABEL, ARCHIVED_LABEL, '.ready', '.landing_zones'):
             if t.exists(payload + '/' + key):
                 remove_metadata(payload + '/' + key)
-        t.sftp.rmdir(t.path(payload))
+        t.filesystem.rmdir(t.path(payload))

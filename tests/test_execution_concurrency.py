@@ -18,6 +18,7 @@ from landingzones.cli import main
 from landingzones.execution.adapters import LocalAdapter
 from landingzones.execution.engine import Executor
 from landingzones.execution.model import load_settings
+from landingzones.execution.source import Source
 from landingzones.execution.storage import StateStore, TransferBusy
 
 
@@ -113,6 +114,23 @@ def test_discovery_slots_and_route_lock_are_separate_from_transfers(tmp_path):
             pytest.fail('discovery oversubscribed')
     with store.discovering('c'), store.locked():
         pass
+
+
+def test_empty_discovery_opens_source_once(tmp_path, monkeypatch):
+    executor = Executor(make_runtime(tmp_path.resolve()))
+    opened = []
+    enter = Source.__enter__
+
+    def open_source(source):
+        opened.append(source)
+        return enter(source)
+
+    monkeypatch.setattr(Source, '__enter__', open_source)
+    monkeypatch.setattr(Source, 'names', lambda source: [])
+    result = executor.discover('a')
+    assert result['status'] == 'completed'
+    assert result['scan']['folders'] == 0
+    assert len(opened) == 1
 
 
 def test_discovery_scans_while_receipts_are_under_maintenance(tmp_path, capsys):

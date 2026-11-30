@@ -18,7 +18,7 @@ import yaml
 from landingzones.execution.engine import Executor
 from landingzones.execution.adapters import LocalAdapter
 from landingzones.execution import adapters, source as source_module
-from landingzones.execution import route_heartbeat
+from landingzones.execution import route_heartbeat, ssh_filesystem
 from landingzones.execution.package import ARCHIVED_LABEL, HOLD_MARKER, LABEL, admit
 from landingzones.execution.storage import TransferBusy
 from landingzones.execution.storage import StateStore
@@ -693,6 +693,7 @@ def configure_rsync_pull(setup, source_root=None):
 
 def test_rsync_pull_uses_private_stage_and_preserves_source_on_failure(setup, filesystem_sftp, monkeypatch):
     root, payload, executor, request = configure_rsync_pull(setup)
+    local_ssh_shell(root, monkeypatch)
     commands = []
 
     def transfer(argv, *, input, pass_fds, **kwargs):
@@ -725,10 +726,10 @@ def test_rsync_pull_uses_private_stage_and_preserves_source_on_failure(setup, fi
             elif path.name != '.ready':
                 shutil.copyfile(path, stage / path.name)
 
-    def no_get(*args):
-        pytest.fail('Direct rsync pulls must bypass individual SFTP downloads')
+    def no_sftp(*args):
+        pytest.fail('Rsync pulls must not open SFTP')
 
-    monkeypatch.setattr(filesystem_sftp, 'get', no_get)
+    monkeypatch.setattr(adapters.SFTPAdapter, '__enter__', no_sftp)
     class FakeRsync:
         def __init__(self, argv, *, pass_fds, **kwargs):
             self.args = argv
@@ -750,7 +751,12 @@ def test_rsync_pull_uses_private_stage_and_preserves_source_on_failure(setup, fi
             self.returncode = 0
             return None, b''
 
-    monkeypatch.setattr(adapters.subprocess, 'Popen', FakeRsync)
+    popen = subprocess.Popen
+
+    def local_process(argv, **kwargs):
+        return FakeRsync(argv, **kwargs) if argv[0] == 'rsync' else popen(argv, **kwargs)
+
+    monkeypatch.setattr(adapters.subprocess, 'Popen', local_process)
     state = executor.submit(request)
     assert state['status'] == 'blocked' and step(state)['attempts'][-1]['phase'] == 'transfer'
     assert payload.is_dir() and not (root / 'a' / payload.name).exists()
@@ -762,22 +768,26 @@ def test_rsync_pull_uses_private_stage_and_preserves_source_on_failure(setup, fi
     assert not payload.exists() and (root / 'a/run-123/data.txt').read_text() == 'accepted data'
 
 
+def local_ssh_shell(root, monkeypatch):
+    bin_dir = root / 'bin'
+    bin_dir.mkdir()
+    ssh = bin_dir / 'ssh'
+    ssh.write_text('#!/bin/sh\nfor arg do last=$arg; done\n'
+                   'case "$last" in "python3 -I -S -c "*|"python3 -I -S -u -c "*) exec sh -c "$last";; esac\n'
+                   'while [ "$#" -gt 0 ] && [ "$1" != rsync ]; do shift; done\n'
+                   '[ "$1" = rsync ] && [ "$2" = --server ] || exit 2\n'
+                   'exec "$@"\n')
+    ssh.chmod(0o700)
+    monkeypatch.setenv('PATH', str(bin_dir) + os.pathsep + os.environ['PATH'])
+
+
 def local_rsync_shell(root, monkeypatch):
     # Simulate only SSH transport: both sides execute the installed rsync locally.
     rsync = shutil.which('rsync')
     help_text = subprocess.check_output([rsync, '--help'], text=True) if rsync else ''
     if '--protect-args' not in help_text and '--secluded-args' not in help_text:
         pytest.skip('Requires rsync with protected arguments')
-    bin_dir = root / 'bin'
-    bin_dir.mkdir()
-    ssh = bin_dir / 'ssh'
-    ssh.write_text('#!/bin/sh\nfor arg do last=$arg; done\n'
-                   'case "$last" in "python3 -I -S -c "*) exec sh -c "$last";; esac\n'
-                   'while [ "$#" -gt 0 ] && [ "$1" != rsync ]; do shift; done\n'
-                   '[ "$1" = rsync ] && [ "$2" = --server ] || exit 2\n'
-                   'exec "$@"\n')
-    ssh.chmod(0o700)
-    monkeypatch.setenv('PATH', str(bin_dir) + os.pathsep + os.environ['PATH'])
+    local_ssh_shell(root, monkeypatch)
 
 
 def test_real_rsync_pull_over_local_shell_fixture(setup, filesystem_sftp, monkeypatch):
@@ -803,6 +813,24 @@ def test_real_rsync_pull_over_local_shell_fixture(setup, filesystem_sftp, monkey
     assert not payload.exists() and not (root / 'state/source-cache').exists()
 
 
+def test_ssh_publication_fallback_preserves_an_existing_directory(tmp_path, monkeypatch):
+    # Exercise the receiver fallback for filesystems without RENAME_NOREPLACE.
+    monkeypatch.setattr(ssh_filesystem.ctypes, 'CDLL', lambda *args, **kwargs: object())
+    root = tmp_path.resolve() / 'incoming'
+    stage = root.parent / '.landingzones-staging-incoming' / 'package'
+    published = root / 'package'
+    stage.mkdir(parents=True)
+    published.mkdir(parents=True)
+    operation = {'action': 'rename', 'path': str(stage), 'destination': str(published)}
+
+    with pytest.raises(FileExistsError):
+        ssh_filesystem.run_operation(str(root), operation)
+    assert stage.is_dir() and published.is_dir()
+    published.rmdir()
+    ssh_filesystem.run_operation(str(root), operation)
+    assert published.is_dir() and not stage.exists()
+
+
 @pytest.mark.parametrize('remote_source', [False, True])
 def test_size_only_move_does_not_hash_payload_and_preserves_known_label(setup, filesystem_sftp, monkeypatch, remote_source):
     root, payload, rows, write, config, _ = setup
@@ -818,7 +846,6 @@ def test_size_only_move_does_not_hash_payload_and_preserves_known_label(setup, f
         pytest.fail('Size-only verification hashed payload bytes')
 
     monkeypatch.setattr(adapters, 'digest', unexpected_digest)
-    monkeypatch.setattr(source_module, 'digest', unexpected_digest)
     state, = Executor(config).discover('a')['results']
     assert state['status'] == 'completed'
     assert state['manifest']['data.txt'] == {'kind': 'file', 'size': len('accepted data')}
@@ -900,7 +927,6 @@ def test_size_only_remote_move_keeps_source_until_publication(setup, openssh_pip
         raise OSError('publication unavailable')
 
     monkeypatch.setattr(adapters, 'digest', unexpected_digest)
-    monkeypatch.setattr(source_module, 'digest', unexpected_digest)
     with monkeypatch.context() as patch:
         patch.setattr(adapters.SFTPAdapter, 'promote', unavailable)
         blocked = Executor(config).submit(request)
@@ -1014,7 +1040,8 @@ def test_remote_move_receipt_precedes_source_cleanup(setup, openssh_pipe, monkey
         if fault == 'sync_failed':
             def unavailable(*args):
                 raise OSError('receiver cannot flush the stage')
-            patch.setattr(adapters.SFTPAdapter, 'sync_directory', unavailable)
+            adapter_type = adapters.RemoteRsyncAdapter if transfer_adapter == 'rsync' else adapters.SFTPAdapter
+            patch.setattr(adapter_type, 'sync_directory', unavailable)
         if fault in ('lost_rename_reply', 'lost_and_collected'):
             promote = adapters.SFTPAdapter.promote
             def interrupted(transport, stage, final):

@@ -105,7 +105,7 @@ class Executor:
             raise ValueError('Unknown configured connection')
         step = groups[group][0]
         remote_destination = step.destination.startswith(('ssh://', 'sftp://', 'ena://'))
-        if remote_destination and step.operation == 'move' and not step.sftp_publication:
+        if remote_destination and step.operation == 'move' and not step.durable_remote_publication:
             raise ValueError('Remote destination move requires durable publication support; use copy or a legacy route')
         if step.adapter == 'sftp' and step.operation == 'move' and step.source.startswith(('ssh://', 'sftp://')):
             raise ValueError('SFTP destination moves require a local source')
@@ -391,6 +391,9 @@ class Executor:
             return {'connection': connection, 'results': results, 'status': 'completed', 'held': True}
         if scan_error is not None:
             raise scan_error
+        if not candidates:
+            status = 'blocked' if any(r['status'] in ('blocked', 'parked') for r in results) else 'completed'
+            return {'connection': connection, 'results': results, 'status': status}
         with Source(step, self.settings) as source:
             resumed = {r['payload_name'] for r in results}
             for payload, waiting in candidates.items():
@@ -543,7 +546,7 @@ class Executor:
             # Older size-copy receipts still accepted a full source checksum manifest.
             source_step = replace(step, verification='checksum')
         payload = state['payload_name']
-        remote_move = step.sftp_publication and step.operation == 'move'
+        remote_move = step.durable_remote_publication and step.operation == 'move'
         label_name = ARCHIVED_LABEL if step.archive_handoff_label else LABEL
 
         def check_transfer_control():
@@ -588,7 +591,7 @@ class Executor:
                 work['itinerary_status'] = ('unspecified' if not itinerary else
                     'on_plan' if observed == itinerary[:len(observed)] else 'discrepancy')
                 transport.write_label(stage, label)
-                if step.applies_publication_permissions and not step.sftp_publication:
+                if step.applies_publication_permissions and not step.durable_remote_publication:
                     transport.prepare_publication(stage, state['manifest'])
                 work['output_label'] = label
                 if cache.exists():
@@ -655,9 +658,9 @@ class Executor:
                     # already collected the output. Retain the source for reconciliation.
                     if not transport.exists(payload) or transport.inspect(payload) != state['manifest']:
                         raise ValueError('Remote delivery cannot be confirmed after interruption; source retained')
-                    with transport.sftp.open(transport.path(payload) + '/' + label_name, 'rb') as label:
-                        if json.load(label) != work['output_label']:
-                            raise ValueError('Remote publication label changed; source retained')
+                    label = transport.read_file(transport.path(payload) + '/' + label_name)
+                    if json.loads(label) != work['output_label']:
+                        raise ValueError('Remote publication label changed; source retained')
                 if remote_move:
                     transport.confirm_publication(stage)
                 # Only this executor may remove its private stage. With durable intent,
