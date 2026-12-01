@@ -7,7 +7,7 @@ import stat
 
 from .adapters import RemoteRsyncAdapter, SFTPAdapter, manifest, cleanup
 from .model import local_root, name
-from .package import ARCHIVED_LABEL, HOLD_MARKER, LABEL
+from .package import ARCHIVED_LABEL, HOLD_MARKER, LABEL, READY_MARKER
 
 
 class Source:
@@ -34,17 +34,18 @@ class Source:
         return sorted(name(p.name) for p in self.root.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith('.'))
 
     def ready(self, payload):
-        if self.step.readiness_policy == 'managed_ready':
+        filename = self.step.required_marker
+        if filename is None:
             return True  # This input is exclusively published by a trusted producer.
         if self.remote:
             try:
-                mode = self.transport.check_path(self.transport.path(payload + '/.ready')).st_mode
+                mode = self.transport.check_path(self.transport.path(payload + '/' + filename)).st_mode
                 return stat.S_ISREG(mode)
             except IOError as exc:
                 if exc.errno == errno.ENOENT:
                     return False
                 raise
-        marker = self.root / payload / '.ready'
+        marker = self.root / payload / filename
         return marker.is_file() and not marker.is_symlink()
 
     def held(self, payload):
@@ -148,7 +149,7 @@ class Source:
                 t.filesystem.remove(t.path(relative))
             else:
                 raise ValueError('Special metadata file refused')
-        for key in (LABEL, ARCHIVED_LABEL, '.ready', '.landing_zones'):
+        for key in (LABEL, ARCHIVED_LABEL, READY_MARKER, '.landing_zones'):
             if t.exists(payload + '/' + key):
                 remove_metadata(payload + '/' + key)
         t.filesystem.rmdir(t.path(payload))
