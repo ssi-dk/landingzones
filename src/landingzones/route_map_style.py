@@ -7,11 +7,11 @@ MAP_CSS = """
 .map-shell { background:#fff; border:1px solid var(--line); border-radius:12px; }
 .map-layout { display:grid; grid-template-columns:minmax(0,1fr) clamp(220px,32%,345px); }
 .map-diagram { display:flex; flex-direction:column; min-width:0; }
-.map-graph { position:relative; flex:1; display:grid; align-items:center; min-height:175px;
+.map-graph { position:relative; flex:1; min-height:max(175px,var(--label-height,0px));
  background:radial-gradient(circle,#d4e4dc 1px,transparent 1px) #f6f9f7;
  background-size:16px 16px; border-radius:11px 0 0 0; }
 .map-connections { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
-.map-nodes { position:relative; display:flex; flex-wrap:wrap; justify-content:center;
+.map-nodes { position:relative; display:flex; flex-wrap:wrap; justify-content:center; align-content:center;
  gap:3.5rem clamp(1.3rem,3.8vw,4rem); padding:3.15rem 1rem; }
 .map-icon { display:block; flex:none; width:16px; height:16px; }
 .map-node { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:.45rem;
@@ -21,6 +21,15 @@ MAP_CSS = """
 .map-node .map-icon { color:#30685b; width:21px; height:21px; }
 .map-node[data-highlight],.map-node[aria-expanded="true"] { border-color:#19866a; background:#e2f4e9;
  box-shadow:0 0 0 2px #19866a50; color:#064e3d; }
+.map-edge-stack { position:relative; display:grid; justify-items:center; gap:.2rem; width:max-content;
+ max-width:min(175px,calc(100% - 1rem)); padding:0; margin:0 auto .5rem; list-style:none; }
+.map-positioned .map-edge-stack { position:absolute; margin:0; }
+.map-edge-stack li { min-width:0; max-width:100%; }
+.map-edge-stack[data-displaced]::before { content:attr(aria-label); font-size:.66rem; color:var(--sub);
+ text-align:center; overflow-wrap:anywhere; }
+.map-edge-run { display:block; padding:.15rem .48rem; background:#e9f6ee; border:1px solid #9dc9b7;
+ border-radius:5px; font-size:.72rem; line-height:1.35; font-weight:650; overflow-wrap:anywhere; text-decoration:none; }
+.map-edge-run:hover,.map-edge-run[data-highlight] { background:#cff0dd; border-color:#399276; text-decoration:underline; }
 .map-preview { min-height:3rem; padding:.55rem .85rem; border-top:1px solid #e0e9e4;
  display:flex; align-items:center; flex-wrap:wrap; gap:.15rem .65rem; font-size:.8rem; color:var(--sub); }
 .map-preview span { overflow-wrap:anywhere; } .map-preview strong { color:var(--ink); }
@@ -86,7 +95,7 @@ MAP_CSS = """
 #recent .map-note { margin-top:.4rem; }
 @media(max-width:720px) {
  .map-layout { grid-template-columns:minmax(0,1fr); }
- .map-graph { border-radius:11px 11px 0 0; min-height:140px; }
+ .map-graph { border-radius:11px 11px 0 0; min-height:max(140px,var(--label-height,0px)); }
  .map-nodes { gap:1.9rem 1.2rem; padding:2rem .8rem; }
  .map-node { padding:.5rem .7rem; }
  .map-route-panel { border-left:0; border-top:1px solid var(--line); }
@@ -106,7 +115,12 @@ MAP_SCRIPT = r"""
   const routes = [...overview.querySelectorAll('.map-route-button')];
   const nodes = [...overview.querySelectorAll('.map-node')];
   const cards = [...overview.querySelectorAll('.transfer-card')];
+  const stacks = new Map([...graph.querySelectorAll('.map-edge-stack')].map(stack => [stack.dataset.edge, stack]));
+  const links = [...graph.querySelectorAll('.map-edge-run')];
+  const linkCards = new Map(links.map(link => [link, document.getElementById(link.hash.slice(1))]));
+  const edgeKey = route => route.dataset.source + ':' + route.dataset.target;
   const routesById = new Map(routes.map(route => [route.dataset.routeId, route]));
+  const edgeRoutes = new Map(routes.map(route => [edgeKey(route), route]));
   const cardRoutes = new Map(cards.map(card => [card,
     new Map(card.dataset.journeyRoutes.split(' ').filter(Boolean).map(entry => {
       const [id, status] = entry.split(':');
@@ -121,12 +135,13 @@ MAP_SCRIPT = r"""
   let selected, hovered, focused;
   let highlighted = new Map();
   const edgeStyles = {
-    base: ['#9eb9af', 1], upcoming: ['#66837b', 1.6], observed: ['#48796d', 1.7],
+    base: ['#9eb9af', 1], upcoming: ['#66837b', 1.6], observed: ['#48796d', 1.7], running: ['#27896f', 1.9],
     completed: ['#48796d', 1.7], active: ['#08755b', 2.5],
   };
 
   function draw() {
     if (!context) return;
+    graph.classList.add('map-positioned');
     const rect = graph.getBoundingClientRect();
     const scale = window.devicePixelRatio || 1;
     canvas.width = Math.round(rect.width * scale);
@@ -137,6 +152,7 @@ MAP_SCRIPT = r"""
       return {x: box.left + box.width / 2 - rect.left, y: box.top + box.height / 2 - rect.top,
               w: box.width / 2 + 4, h: box.height / 2 + 4};
     });
+    const anchors = new Map();
     function anchor(box, control) {
       const dx = control.x - box.x;
       const dy = control.y - box.y;
@@ -144,22 +160,34 @@ MAP_SCRIPT = r"""
       return {x: box.x + dx * factor, y: box.y + dy * factor};
     }
     function edge(route, status) {
-      const a = boxes[Number(route.dataset.source)];
-      const b = boxes[Number(route.dataset.target)];
+      const { source, target } = route.dataset;
+      const key = edgeKey(route);
+      const hasRuns = stacks.has(key);
+      const a = boxes[Number(source)];
+      const b = boxes[Number(target)];
       let control, start, end;
       if (a === b) {
-        control = {x:a.x, y:a.y - a.h - 32};
-        start = {x:a.x - a.w / 2, y:a.y - a.h};
-        end = {x:a.x + a.w / 2, y:a.y - a.h};
+        const side = hasRuns ? 1 : -1;
+        control = {x:a.x, y:a.y + side * (a.h + 32)};
+        start = {x:a.x - a.w / 2, y:a.y + side * a.h};
+        end = {x:a.x + a.w / 2, y:a.y + side * a.h};
       } else {
         const dx = b.x - a.x;
         const dy = b.y - a.y;
         const size = Math.hypot(dx, dy);
-        const bend = Math.min(93, Math.max(50, size * .29));
+        let bend = Math.min(93, Math.max(50, size * .29));
+        const reverseHasRuns = stacks.has(target + ':' + source);
+        if (Math.abs(dy) < 5 && hasRuns !== reverseHasRuns) {
+          bend *= Math.sign(dx) * (hasRuns ? -1 : 1);
+        }
         control = {x: Math.max(6, Math.min(rect.width - 6, (a.x + b.x) / 2 + dy * bend / size)),
                    y: Math.max(6, Math.min(rect.height - 6, (a.y + b.y) / 2 - dx * bend / size))};
         start = anchor(a, control);
         end = anchor(b, control);
+      }
+      if (hasRuns) {
+        anchors.set(key, {x: (start.x + 2 * control.x + end.x) / 4,
+                          y: (start.y + 2 * control.y + end.y) / 4});
       }
       const [color, width] = edgeStyles[status];
       context.strokeStyle = context.fillStyle = color;
@@ -177,9 +205,9 @@ MAP_SCRIPT = r"""
       context.lineTo(end.x - arrow * Math.cos(direction + .53), end.y - arrow * Math.sin(direction + .53));
       context.fill();
     }
-    const selectedEdges = new Map();
+    const selectedEdges = new Map([...stacks.keys()].map(key => [key, [edgeRoutes.get(key), 'running']]));
     for (const [route, status] of highlighted) {
-      const pair = route.dataset.source + ':' + route.dataset.target;
+      const pair = edgeKey(route);
       if (!selectedEdges.has(pair) || edgeStyles[status][1] > edgeStyles[selectedEdges.get(pair)[1]][1]) {
         selectedEdges.set(pair, [route, status]);
       }
@@ -194,18 +222,59 @@ MAP_SCRIPT = r"""
       }
     }
     for (const [route, status] of selectedEdges.values()) edge(route, status);
+    placeStacks(rect.width, boxes, anchors);
+  }
+
+  function placeStacks(width, boxes, anchors) {
+    const occupied = boxes.map(box => ({left: box.x - box.w, right: box.x + box.w,
+                                        top: box.y - box.h, bottom: box.y + box.h}));
+    let bottom = 0;
+    for (const [key, anchor] of [...anchors].sort((a, b) => a[1].y - b[1].y || a[1].x - b[1].x)) {
+      const stack = stacks.get(key);
+      stack.removeAttribute('data-displaced');
+      stack.style.width = '';
+      const initialTop = anchor.y + 6;
+      let top = initialTop;
+      const stackWidth = stack.offsetWidth;
+      stack.style.width = stackWidth + 'px';
+      const left = Math.max(8, Math.min(width - stackWidth - 8, anchor.x - stackWidth / 2));
+      const right = left + stackWidth;
+      let height = stack.offsetHeight;
+      for (const box of occupied.sort((a, b) => a.top - b.top)) {
+        if (left < box.right + 5 && right > box.left - 5 && top < box.bottom + 5 && top + height > box.top - 5) {
+          top = box.bottom + 5;
+          if (top > initialTop + 12 && !stack.hasAttribute('data-displaced')) {
+            stack.setAttribute('data-displaced', '');
+            height = stack.offsetHeight;
+          }
+        }
+      }
+      stack.style.left = left + 'px';
+      stack.style.top = top + 'px';
+      occupied.push({left, right, top, bottom: top + height});
+      bottom = Math.max(bottom, top + height + 10);
+    }
+    graph.style.setProperty('--label-height', Math.ceil(bottom) + 'px');
   }
 
   function update() {
     const target = hovered || focused || selected;
     const picked = target?.classList.contains('map-route-button') ? target : undefined;
-    const card = target?.closest('.transfer-card');
+    const linkCard = linkCards.get(target);
+    const card = target?.closest('.transfer-card') || linkCard;
     highlighted = picked ? new Map([[picked, 'active']]) : cardRoutes.get(card) || new Map();
+    if (linkCard) {
+      const edge = target.closest('.map-edge-stack').dataset.edge;
+      highlighted = new Map([...highlighted].filter(([route, status]) => status === 'active' && edgeKey(route) === edge));
+    }
     const litNodes = new Set([...highlighted.keys()].flatMap(route => [route.dataset.source, route.dataset.target]));
     if (target?.dataset.nodeId !== undefined) litNodes.add(target.dataset.nodeId);
     for (const node of nodes) node.toggleAttribute('data-highlight', litNodes.has(node.dataset.nodeId));
     for (const route of routes) route.toggleAttribute('data-highlight', highlighted.has(route));
     for (const [run, journey] of cardRoutes) run.toggleAttribute('data-highlight', run === card || journey.has(picked));
+    for (const [link, run] of linkCards) {
+      link.toggleAttribute('data-highlight', run === card || cardRoutes.get(run).get(picked) === 'active');
+    }
     preview.replaceChildren(picked ? picked.parentElement.querySelector('.map-path').content.cloneNode(true) :
                                       instruction.cloneNode(true));
     draw();
@@ -261,6 +330,16 @@ MAP_SCRIPT = r"""
     });
   }
   for (const card of cards) track(card);
+  for (const [link, card] of linkCards) {
+    track(link);
+    link.addEventListener('click', event => {
+      event.preventDefault();
+      const details = card.querySelector('details');
+      details.open = true;
+      details.querySelector('summary').focus({preventScroll:true});
+      card.scrollIntoView({block:'nearest'});
+    });
+  }
 
   search.hidden = false;
   search.addEventListener('input', () => {

@@ -1664,9 +1664,10 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
                      is_end_point=True)
     inbound = replace(push, identifier="return", source="sftp://operator@recipient.example/incoming",
                       destination="/returned")
+    parallel = replace(push, identifier="parallel", source="/parallel")
     remote = replace(pull, identifier="remote", system="analysis", source="/outgoing", destination="/archive")
     disabled = replace(finish, identifier="disabled", enabled=False)
-    sync_transfer_definitions(url, [pull, push, inbound, remote, finish, disabled])
+    sync_transfer_definitions(url, [pull, push, inbound, parallel, remote, finish, disabled])
     token = tmp_path / "token"
     token.write_text("a" * 32)
     token.chmod(0o600)
@@ -1694,6 +1695,9 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
         event(push, flight_id, "panel-flight", "started", "transfer", timedelta(seconds=6), "priority", {
             "request_id": "b" * 64, "progress": {"bytes_done": 25, "bytes_total": 100},
         }),
+        event(parallel, str(uuid.uuid4()), "panel & parallel", "started", "cleanup", timedelta(seconds=5), "priority"),
+        event(inbound, str(uuid.uuid4()), "panel-return", "started", "transfer", timedelta(seconds=4), "return"),
+        event(inbound, str(uuid.uuid4()), "panel-stale", "started", "transfer", timedelta(minutes=3), "priority"),
         event(finish, str(uuid.uuid4()), "recent-panel", "completed", "cleanup", timedelta(hours=47), "archive"),
         event(finish, str(uuid.uuid4()), "older-panel", "completed", "cleanup", timedelta(hours=49), "archive"),
     ]
@@ -1723,9 +1727,16 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
     assert 'aria-description="Sequencers → Calc · Scanning"' in diagram
     assert 'data-control-scope="routes"' not in diagram
     assert 'panel-flight</a> <time' in diagram
-    assert active.count('class="transfer-card"') == 1
+    labels = diagram.split('<ul class="map-edge-stack" data-edge="1:3"', 1)[1].split('</ul>', 1)[0]
+    assert labels.count('class="map-edge-run"') == 2
+    assert '>panel-flight</a>' in labels and '>panel &amp; parallel</a>' in labels
+    assert 'panel-return' not in labels
+    reverse_labels = diagram.split('<ul class="map-edge-stack" data-edge="3:1"', 1)[1].split('</ul>', 1)[0]
+    assert reverse_labels.count('class="map-edge-run"') == 1 and '>panel-return</a>' in reverse_labels
+    assert diagram.count('class="map-edge-stack"') == 2
+    assert active.count('class="transfer-card"') == 3
     assert 'aria-label="25.0% transferred"' in active
-    journey = active.split('<ol class="journey"', 1)[1].split("</ol>", 1)[0]
+    journey = active.split('>panel-flight</span>', 1)[1].split('<ol class="journey"', 1)[1].split("</ol>", 1)[0]
     assert journey.index('Sequencers → Calc') < journey.index('Calc → SSI Compute') < journey.index('finish · delivered')
     assert '<li class="journey-stage completed">' in journey
     assert '<li class="journey-stage active"><span class="stage-status">Transferring' in journey
@@ -1739,6 +1750,7 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
     assert 'value="archive" selected' in filtered and 'value="priority"' in filtered
     assert 'aria-description="Calc → SSI Compute · Transfer in progress"' in filtered
     assert "panel-flight" not in filtered
+    assert 'class="map-edge-stack"' not in filtered
     admin = app.respond("/admin", authorization=basic)[2]
     assert f'data-control-scope="requests" data-control-target="{"b" * 64}"' in admin
     assert 'data-control-scope="routes" data-control-target="push"' in admin

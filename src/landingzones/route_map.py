@@ -208,15 +208,24 @@ def _stage_html(key, pair, status, label, live):
 
 def _active_transfers(runs, endpoints, successors, aliases, route_ids, routes, admin, editable, activity_table):
     cards = []
+    arrow_runs = defaultdict(list)
     for run in runs:
         live = [attempt for attempt in run['activity'] if _active(attempt)]
         if not live:
             continue
         journey, possible = _run_journey(run, endpoints, successors, aliases)
         name = _run_name(run) or live[0]['request_id'] or live[0]['transfer_identifier']
+        card_id = f'transfer-{len(cards)}'
         stages = ''.join(_stage_html(*item) for item in journey)
-        matches = ' '.join(f'{route_ids[key]}:{status}' for key, pair, status, _, _ in journey
-                           if key in route_ids and pair == endpoints[key])
+        matches = []
+        arrows = set()
+        for key, pair, status, _, _ in journey:
+            if key in route_ids and pair == endpoints[key]:
+                matches.append(f'{route_ids[key]}:{status}')
+                if status == 'active':
+                    arrows.add((pair[0][0], pair[1][0]))
+        for arrow in sorted(arrows):
+            arrow_runs[arrow].append((card_id, name))
         detail = activity_table([(name, attempt) for attempt in live])
         actions = _run_link(run, 'Open run timeline') if run['run_id'] else ''
         if admin and run['run_id']:
@@ -231,7 +240,7 @@ def _active_transfers(runs, endpoints, successors, aliases, route_ids, routes, a
             names = ', '.join(routes[key]['transfer_identifier'] for key in possible)
             next_routes = f'<p class="map-note">Possible next routes · {escape(names)}</p>'
         cards.append(
-            f'<article class="transfer-card" data-journey-routes="{matches}">'
+            f'<article class="transfer-card" id="{card_id}" data-journey-routes="{" ".join(matches)}">'
             f'<details><summary><span class="transfer-name">{escape(name)}</span>'
             f'{_tags(run["tags"][:2])}'
             '<span class="transfer-detail-label">Details</span></summary>'
@@ -239,9 +248,23 @@ def _active_transfers(runs, endpoints, successors, aliases, route_ids, routes, a
             f'<div class="map-actions">{actions}</div></div></details>'
             f'<ol class="journey" aria-label="Transfer stages">{stages}</ol>{next_routes}</article>'
         )
-    return ('<section id="current"><div class="map-heading"><h2>Active transfers</h2>'
-            f'<span>{len(cards)} runs</span></div><div class="run-list">'
-            + (''.join(cards) or '<p class="empty">No current attempts reported.</p>') + '</div></section>')
+    count = f'{len(cards)} run' + ('' if len(cards) == 1 else 's')
+    current = ('<section id="current"><div class="map-heading"><h2>Active transfers</h2>'
+               f'<span>{count}</span></div><div class="run-list">'
+               + (''.join(cards) or '<p class="empty">No current attempts reported.</p>') + '</div></section>')
+    return current, arrow_runs
+
+
+def _arrow_labels(arrow_runs, nodes):
+    stacks = []
+    for (source, target), runs in arrow_runs.items():
+        edge = f'{nodes[source]}:{nodes[target]}'
+        direction = escape(f'{source} → {target}')
+        items = ''.join(f'<li><a class="map-edge-run" href="#{card_id}">{escape(name)}</a></li>'
+                        for card_id, name in runs)
+        stacks.append(f'<ul class="map-edge-stack" data-edge="{edge}" aria-label="{direction}">'
+                      f'{items}</ul>')
+    return ''.join(stacks)
 
 
 def route_map(definitions, all_runs, visible_runs, scheduler, controls, local_runtime_ids, local_system, hosts,
@@ -306,8 +329,8 @@ def route_map(definitions, all_runs, visible_runs, scheduler, controls, local_ru
                              latest(arrivals[pair[1]]), key in editable)
         entries.append((key not in active, scan != 'scanning', not route['enabled'], identifier, entry))
 
-    current = _active_transfers(visible_runs, endpoints, successors, aliases, route_ids, routes,
-                                admin, editable, activity_table)
+    current, arrow_runs = _active_transfers(visible_runs, endpoints, successors, aliases, route_ids, routes,
+                                            admin, editable, activity_table)
     if not nodes:
         return ('<section id="routes"><h2>Route map</h2>'
                 '<p class="empty">No configured routes in this view.</p></section>' + current)
@@ -318,7 +341,8 @@ def route_map(definitions, all_runs, visible_runs, scheduler, controls, local_ru
         '<div id="transfer-overview"><section id="routes"><div class="map-heading"><h2>Route map</h2></div>'
         '<div class="map-shell"><div class="map-layout"><div class="map-diagram">'
         '<div class="map-graph" role="group" aria-label="Connected systems">'
-        f'<canvas class="map-connections" aria-hidden="true"></canvas><div class="map-nodes">{buttons}</div></div>'
+        f'<canvas class="map-connections" aria-hidden="true"></canvas><div class="map-nodes">{buttons}</div>'
+        + _arrow_labels(arrow_runs, nodes) + '</div>'
         '<div class="map-preview"><span>Choose a route to see its source and destination.</span></div></div>'
         '<div class="map-route-panel"><div class="map-filter">'
         '<input id="route-search" type="search" aria-label="Find a route" placeholder="Find a route" hidden>'
