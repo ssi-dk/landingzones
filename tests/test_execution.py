@@ -457,6 +457,76 @@ def test_readiness_is_not_created_by_relabelling(setup):
     assert not (root / 'a/run-123').exists()
 
 
+@pytest.mark.parametrize('operation', ['copy', 'move'])
+def test_named_marker_controls_discovery_and_explicit_pickup(setup, operation):
+    root, payload, rows, write, config, request = setup
+    filename = 'transfer complete.txt'
+    marker = payload / filename
+    rows[0].update(readiness_policy='marker_file', readiness_marker=filename, operation=operation)
+    write()
+    executor = Executor(config)
+
+    # The producer's folder and its partial data are visible during a long copy.
+    # The legacy .ready file and a similarly named nested file do not admit it.
+    (payload / 'empty-directory' / filename).touch()
+    for contents in ('first part', 'first part and the rest'):
+        (payload / 'data.txt').write_text(contents)
+        discovered = executor.discover('a')
+        assert discovered['results'] == [] and discovered['scan']['folders'] == 0
+        assert not (root / 'a' / payload.name).exists()
+    with pytest.raises(ValueError, match=filename):
+        executor.submit(request)
+    marker.mkdir()
+    assert executor.discover('a')['results'] == []
+    marker.rmdir()
+    marker.symlink_to(payload / 'data.txt')
+    assert executor.discover('a')['results'] == []
+    marker.unlink()
+
+    marker.write_text('producer finished')
+    (payload / HOLD_MARKER).touch()
+    assert executor.discover('a')['results'][0]['reason'] == HOLD_MARKER
+    (payload / HOLD_MARKER).unlink()
+    discovered = executor.discover('a')
+    assert discovered['scan']['ready'] == 1
+    state, = discovered['results']
+    assert state['status'] == 'completed' and step(state)['definition']['readiness_marker'] == filename
+    delivered = root / 'a' / payload.name
+    assert (delivered / filename).read_text() == 'producer finished'
+    assert (delivered / 'data.txt').read_text() == 'first part and the rest'
+    assert payload.exists() == (operation == 'copy')
+
+
+def test_named_marker_is_rechecked_before_discovery_admits(setup, monkeypatch):
+    _, payload, rows, write, config, _ = setup
+    marker = payload / 'complete.flag'
+    marker.touch()
+    rows[0].update(readiness_policy='marker_file', readiness_marker=marker.name)
+    write()
+    executor = Executor(config)
+    discover = executor._discover
+
+    def remove_marker(*args):
+        marker.unlink()
+        return discover(*args)
+
+    monkeypatch.setattr(executor, '_discover', remove_marker)
+    assert executor.discover('a')['results'] == []
+    assert payload.is_dir()
+
+
+@pytest.mark.parametrize('policy, filename', [
+    ('marker_file', ''), ('marker_file', '../complete'), ('marker_file', 'nested/complete'),
+    ('marker_file', HOLD_MARKER), ('managed_ready', 'complete.flag'),
+])
+def test_invalid_named_marker_configuration_is_rejected(setup, policy, filename):
+    _, _, rows, write, config, request = setup
+    rows[0].update(readiness_policy=policy, readiness_marker=filename)
+    write()
+    with pytest.raises(ValueError, match='readiness_marker'):
+        Executor(config).preflight(request)
+
+
 def test_destination_conflict_is_parked_before_cleanup(setup):
     root, payload, rows, write, config, request = setup
     rows[0]['operation'] = 'move'
@@ -667,16 +737,25 @@ def test_route_heartbeat_uses_remote_transport(setup, filesystem_sftp, monkeypat
     assert not list(payload.parent.iterdir()) and not list((root / 'a').iterdir())
 
 
-def test_configured_remote_pull_and_cleanup_use_local_handoff(setup, filesystem_sftp):
+@pytest.mark.parametrize('readiness_marker', ['', 'complete.flag'])
+def test_configured_remote_pull_and_cleanup_use_local_handoff(setup, filesystem_sftp, readiness_marker):
     root, payload, rows, write, config, request = setup
     rows[0].update(source='sftp://producer@example.invalid' + str(payload.parent), operation='move')
     rows[0]['credential_ref'] = 'test'
+    if readiness_marker:
+        rows[0].update(readiness_policy='marker_file', readiness_marker=readiness_marker)
     write()
     credentials(config)
-    state = Executor(config).discover('a')['results'][0]
+    executor = Executor(config)
+    if readiness_marker:
+        assert executor.discover('a')['scan']['folders'] == 0
+        (payload / readiness_marker).touch()
+    state = executor.discover('a')['results'][0]
     assert state['status'] == 'completed'
     assert not payload.exists()
     assert (root / 'a/run-123/data.txt').read_text() == 'accepted data'
+    if readiness_marker:
+        assert (root / 'a/run-123' / readiness_marker).is_file()
 
 
 def configure_rsync_pull(setup, source_root=None):
@@ -790,8 +869,12 @@ def local_rsync_shell(root, monkeypatch):
     local_ssh_shell(root, monkeypatch)
 
 
-def test_real_rsync_pull_over_local_shell_fixture(setup, filesystem_sftp, monkeypatch):
-    root, payload, executor, request = configure_rsync_pull(setup, setup[0] / 'input [ab]')
+@pytest.mark.parametrize('readiness_marker', ['', 'producer complete.txt'])
+def test_real_rsync_pull_over_local_shell_fixture(setup, filesystem_sftp, monkeypatch, readiness_marker):
+    root, _, rows, _, _, _ = setup
+    if readiness_marker:
+        rows[0].update(readiness_policy='marker_file', readiness_marker=readiness_marker)
+    root, payload, executor, request = configure_rsync_pull(setup, root / 'input [ab]')
     # A generator using an unescaped source glob would read this other queue.
     shadow = root / 'input a' / payload.name
     shadow.mkdir(parents=True)
@@ -803,6 +886,9 @@ def test_real_rsync_pull_over_local_shell_fixture(setup, filesystem_sftp, monkey
     (payload / '.dotfile').write_bytes(b'hidden')
     (payload / '.landing_zones').mkdir()
     (payload / '.landing_zones/metadata').touch()
+    if readiness_marker:
+        assert executor.discover('a')['scan']['folders'] == 0
+        (payload / readiness_marker).touch()
     state = executor.submit(request)
     assert state['status'] == 'completed', step(state)['attempts']
     published = root / 'a' / payload.name
@@ -810,6 +896,8 @@ def test_real_rsync_pull_over_local_shell_fixture(setup, filesystem_sftp, monkey
     assert (published / '.dotfile').read_bytes() == b'hidden'
     assert (published / 'empty-directory').is_dir()
     assert not (published / '.ready').exists() and not (published / '.landing_zones').exists()
+    if readiness_marker:
+        assert (published / readiness_marker).is_file()
     assert not payload.exists() and not (root / 'state/source-cache').exists()
 
 

@@ -128,7 +128,8 @@ class Executor:
                 raise ValueError('Intake folder basename must equal payload_name')
             if source != Path(step.source) / payload:
                 intake_step = replace(step, identifiers='intake:' + step.identifiers, source=str(source.parent), destination=step.source,
-                                      adapter='local', operation=intake['operation'], readiness_policy='producer_marker',
+                                      adapter='local', operation=intake['operation'],
+                                      readiness_policy='marker_file' if step.readiness_marker else 'producer_marker',
                                       publication_group='', publication_directory_mode='', archive_handoff_label=False)
                 admission_step = intake_step
         for work in ([intake_step] if intake_step else []) + [step]:
@@ -148,7 +149,7 @@ class Executor:
                 if source.held(payload):
                     raise ValueError('Package is held by ' + HOLD_MARKER)
                 if not source.ready(payload):
-                    raise ValueError('Producer completion marker .ready is required')
+                    raise ValueError(f'Producer completion marker {admission_step.required_marker} is required')
                 contents, previous = source.inspect(payload), source.label(payload)
                 archived = source.archived_label(payload) if previous is None else None
         else:
@@ -354,7 +355,8 @@ class Executor:
         with self.store.discovering(connection):
             try:
                 with Source(step, self.settings) as source:
-                    candidates = {payload: self._waiting_reason(source, payload) for payload in source.names()}
+                    candidates = {payload: self._waiting_reason(source, payload)
+                                  for payload in source.names() if self._visible_for_pickup(source, payload)}
                 scan = {'scanned_at': now(), 'folders': len(candidates),
                         'ready': sum(reason is None for reason in candidates.values())}
             except (ValueError, OSError) as exc:
@@ -373,10 +375,14 @@ class Executor:
         return dict(result, scan=scan) if scan else result
 
     @staticmethod
+    def _visible_for_pickup(source, payload):
+        return source.step.readiness_policy != 'marker_file' or source.ready(payload)
+
+    @staticmethod
     def _waiting_reason(source, payload):
         if source.held(payload):
             return HOLD_MARKER
-        if not source.ready(payload):
+        if source.step.readiness_policy != 'marker_file' and not source.ready(payload):
             return 'producer readiness'
         return None
 
@@ -399,9 +405,9 @@ class Executor:
             for payload, waiting in candidates.items():
                 if self.operator.admission(connection):
                     break
-                if payload in resumed:
-                    continue
                 try:
+                    if payload in resumed or not self._visible_for_pickup(source, payload):
+                        continue
                     waiting = waiting or self._waiting_reason(source, payload)
                     if waiting:
                         results.append({'payload_name': payload, 'status': 'waiting', 'reason': waiting})

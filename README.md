@@ -269,7 +269,20 @@ may already have changed custody completes its recovery path.
 
 For native execution, put `.landing-zones.dont-move` in the run folder before
 making the folder visible to discovery. Remove it when the package is ready
-for pickup. Use `archive_handoff_label=TRUE` in the transfer table for routes
+for pickup.
+
+A native route can require a named completion file. In its transfer-table row,
+set `readiness_policy` to `marker_file` and `readiness_marker` to a filename such
+as `transfer_complete.txt`. The file must be a regular file at the top level
+of each source run folder. Write it after the producer finishes writing the
+payload. Scheduled discovery only lists folders with the file, and new explicit
+requests require it. `.landing-zones.dont-move` still holds the run when both
+files are present. Custom marker files transfer as part of the payload. Landing
+Zones treats `.ready` as runtime metadata.
+`producer_marker` requires `.ready`. `managed_ready` relies on the producer
+publishing only complete runs.
+
+Use `archive_handoff_label=TRUE` in the transfer table for routes
 that publish to a terminal folder. Before final promotion the private stage
 renames `.landingzones-package.json` to `.landingzones-package.archived.json`.
 A later export admits the folder with a fresh label and retains the archived
