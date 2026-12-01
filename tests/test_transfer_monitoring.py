@@ -1654,16 +1654,19 @@ def test_completed_handoff_stays_out_of_active_attempts_until_downstream_observe
     assert 'No current attempts reported' in app.respond('/')[2]
 
 
-def test_route_map_uses_configured_hosts_stage_arrivals_and_filtered_run_details(tmp_path):
+def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_path):
     url = f"sqlite:///{tmp_path / 'map.sqlite'}"
     pull = TransferDefinition(identifier="pull", system="controller", runtime_id="prod", user="operator",
                               source="sftp://instrument@instrument.example/ready", destination="/handoff")
     push = replace(pull, identifier="push", source="/handoff",
-                   destination="sftp://operator@recipient.example/outgoing", is_end_point=True)
+                   destination="sftp://operator@recipient.example/outgoing")
+    finish = replace(pull, identifier="finish", system="compute", source="/outgoing", destination="/delivered",
+                     is_end_point=True)
     inbound = replace(push, identifier="return", source="sftp://operator@recipient.example/incoming",
                       destination="/returned")
-    remote = replace(pull, identifier="remote", system="analysis", source="/incoming", destination="/archive")
-    sync_transfer_definitions(url, [pull, push, inbound, remote])
+    remote = replace(pull, identifier="remote", system="analysis", source="/outgoing", destination="/archive")
+    disabled = replace(finish, identifier="disabled", enabled=False)
+    sync_transfer_definitions(url, [pull, push, inbound, remote, finish, disabled])
     token = tmp_path / "token"
     token.write_text("a" * 32)
     token.chmod(0o600)
@@ -1672,7 +1675,7 @@ def test_route_map_uses_configured_hosts_stage_arrivals_and_filtered_run_details
         dict(label="Sequencers", kind="sequencer", aliases=["instrument.example"]),
         dict(label="Calc", kind="server", aliases=["controller"]),
         dict(label="uGerm", kind="server", aliases=["analysis"]),
-        dict(label="SSI Compute", kind="server", aliases=["recipient.example"]),
+        dict(label="SSI Compute", kind="server", aliases=["recipient.example", "compute"]),
     ])
     current = datetime.now(timezone.utc).replace(microsecond=0)
     flight_id = str(uuid.uuid4())
@@ -1687,12 +1690,12 @@ def test_route_map_uses_configured_hosts_stage_arrivals_and_filtered_run_details
         )
 
     records = [
-        event(pull, flight_id, "panel-flight", "delivered", "promotion", timedelta(minutes=2), "priority"),
+        event(pull, flight_id, "panel-flight", "completed", "promotion", timedelta(minutes=2), "priority"),
         event(push, flight_id, "panel-flight", "started", "transfer", timedelta(seconds=6), "priority", {
             "request_id": "b" * 64, "progress": {"bytes_done": 25, "bytes_total": 100},
         }),
-        event(push, str(uuid.uuid4()), "recent-panel", "completed", "cleanup", timedelta(hours=47), "archive"),
-        event(push, str(uuid.uuid4()), "older-panel", "completed", "cleanup", timedelta(hours=49), "archive"),
+        event(finish, str(uuid.uuid4()), "recent-panel", "completed", "cleanup", timedelta(hours=47), "archive"),
+        event(finish, str(uuid.uuid4()), "older-panel", "completed", "cleanup", timedelta(hours=49), "archive"),
     ]
     spool = tmp_path / "map-events.tsv"
     spool.write_text(EVENT_HEADER + "\n" + "\n".join(map(event_to_tsv_row, records)) + "\n")
@@ -1708,23 +1711,33 @@ def test_route_map_uses_configured_hosts_stage_arrivals_and_filtered_run_details
         ],
     )))
     page = app.respond("/")[2]
-    diagram, recent = page.split('<section id="recent">', 1)
-    for lane in ("Sequencers", "Calc", "uGerm", "SSI Compute"):
-        assert f"{lane}</div>" in diagram
-    forward = diagram.split('data-route-search="push ', 1)[1].split('aria-controls=', 1)[0]
-    returning = diagram.split('data-route-search="return ', 1)[1].split('aria-controls=', 1)[0]
-    assert 'class="map-edge"' in forward
-    assert 'class="map-edge reversed"' in returning
-    assert 'aria-description="Scanning"' in diagram
-    assert 'aria-label="25.0% transferred"' in diagram
+    before_recent, recent = page.split('<section id="recent">', 1)
+    diagram, active = before_recent.split('<section id="current">', 1)
+    assert diagram.count('class="map-select map-node"') == 4
+    for index, label in enumerate(("Sequencers", "Calc", "uGerm", "SSI Compute")):
+        assert f'aria-label="{label}" data-node-id="{index}"' in diagram
+    forward = diagram.split('aria-label="push" data-route-id="', 1)[1].split('>', 1)[0]
+    returning = diagram.split('aria-label="return" data-route-id="', 1)[1].split('>', 1)[0]
+    assert 'data-source="1" data-target="3"' in forward
+    assert 'data-source="3" data-target="1"' in returning
+    assert 'aria-description="Sequencers → Calc · Scanning"' in diagram
     assert 'data-control-scope="routes"' not in diagram
     assert 'panel-flight</a> <time' in diagram
+    assert active.count('class="transfer-card"') == 1
+    assert 'aria-label="25.0% transferred"' in active
+    journey = active.split('<ol class="journey"', 1)[1].split("</ol>", 1)[0]
+    assert journey.index('Sequencers → Calc') < journey.index('Calc → SSI Compute') < journey.index('finish · delivered')
+    assert '<li class="journey-stage completed">' in journey
+    assert '<li class="journey-stage active"><span class="stage-status">Transferring' in journey
+    assert '<li class="journey-stage upcoming"><span class="stage-status">Awaiting observation' in journey
+    assert 'remote' not in journey and 'disabled' not in journey
+    assert (forward.split('"', 1)[0] + ':active') in active
     recent = recent.split("</section>", 1)[0]
     assert "recent-panel" in recent and "older-panel" not in recent
     assert "panel-flight" not in recent and "Completed at (UTC)" in recent
     filtered = app.respond("/", "tag=archive")[2].split('<section id="recent">', 1)[0]
     assert 'value="archive" selected' in filtered and 'value="priority"' in filtered
-    assert 'class="map-row transferring"' in filtered
+    assert 'aria-description="Calc → SSI Compute · Transfer in progress"' in filtered
     assert "panel-flight" not in filtered
     admin = app.respond("/admin", authorization=basic)[2]
     assert f'data-control-scope="requests" data-control-target="{"b" * 64}"' in admin

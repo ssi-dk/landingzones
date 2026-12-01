@@ -1,174 +1,292 @@
-"""Styles and keyboard and pointer interactions for the route map."""
+"""Styles and interactions for the transfer topology and run journeys."""
 
 MAP_CSS = """
-#routes { display:flow-root; position:relative; }
 .map-heading { display:flex; align-items:baseline; justify-content:space-between; gap:.75rem; margin:.95rem 0 .55rem; }
 .map-heading h2 { margin:0; font-size:1.22rem; }
 .map-heading > span,.map-filter,.map-note { color:var(--sub); font-size:.8rem; }
-.map-filter { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:.35rem .7rem; }
-.map-filter input { width:min(12rem,38vw); }
-.map-no-routes { padding:.8rem; }
-.map-shell { background:#fff; border:1px solid #cbdcd5; border-radius:12px; }
-.map-scroll { overflow:auto; max-height:clamp(285px,47vh,475px); scrollbar-gutter:stable; border-radius:12px 12px 0 0; }
-.map-grid { position:relative; min-width:max(680px,calc(var(--lanes) * 226px)); isolation:isolate; }
-.map-hosts,.map-row { display:grid; grid-template-columns:repeat(calc(var(--lanes) * 2),minmax(0,1fr)); }
-.map-hosts { position:sticky; top:0; z-index:2; background:#f5f8f6; box-shadow:0 1px #cbdcd5; }
-.map-host { grid-column:span 2; display:flex; align-items:center; gap:.55rem; padding:.65rem .95rem;
- border-inline-end:1px solid #e0e9e4; font-size:.82rem; font-weight:720; color:#30504d; }
-.map-host .map-icon { background:#e6ecef; color:#315467; width:26px; height:26px; padding:5px; border-radius:7px; }
-.map-host.lane-1 .map-icon { background:#ddefe8; color:#106450; }
-.map-host.lane-2 .map-icon { background:#ece6f6; color:#695489; }
-.map-host.lane-3 .map-icon { background:#e4ecfa; color:#315889; }
-.map-host.lane-4 .map-icon { background:#f8ebdc; color:#825a30; }
+.map-shell { background:#fff; border:1px solid var(--line); border-radius:12px; }
+.map-layout { display:grid; grid-template-columns:minmax(0,1fr) clamp(220px,32%,345px); }
+.map-diagram { display:flex; flex-direction:column; min-width:0; }
+.map-graph { position:relative; flex:1; display:grid; align-items:center; min-height:175px;
+ background:radial-gradient(circle,#d4e4dc 1px,transparent 1px) #f6f9f7;
+ background-size:16px 16px; border-radius:11px 0 0 0; }
+.map-connections { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+.map-nodes { position:relative; display:flex; flex-wrap:wrap; justify-content:center;
+ gap:3.5rem clamp(1.3rem,3.8vw,4rem); padding:3.15rem 1rem; }
 .map-icon { display:block; flex:none; width:16px; height:16px; }
-.map-row { position:relative; min-height:76px; padding:.45rem 0 .35rem; border-bottom:1px solid #e2ece7;
- background:repeating-linear-gradient(to right,transparent 0 calc(100% / var(--lanes) - 1px),
- #e6ede8 calc(100% / var(--lanes) - 1px) calc(100% / var(--lanes))); }
-.map-row.transferring { background-color:#f0f8f4; }
-.map-row:last-child { border-bottom:none; }
-.map-select { position:relative; min-width:0; color:var(--ink); background:#fff; border:1px solid #cbdcd6;
- font-size:.78rem; padding:.27rem .42rem; display:flex; align-items:center; gap:.35rem; text-align:left; }
-.map-select > span:not(.scan-dot,.map-meter) { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
-.map-select:hover,.map-select[aria-expanded="true"] { background:#e8f4ed; border-color:#397f6c; }
-.map-node { grid-row:1; align-self:start; justify-self:center; min-height:28px; max-width:calc(100% - 18px);
- z-index:1; font-weight:650; }
-.map-node .map-icon { color:#476d66; }
-.map-node > span:first-of-type { direction:rtl; text-align:left; unicode-bidi:plaintext; }
-.scan-dot { width:8px; height:8px; border:1.45px solid #ae771e; border-radius:50%; flex:none; }
-.scan-dot.scanning { background:#b47b24; }
-.map-edge { --route-color:#6a847c; position:absolute; top:36px; left:var(--left); width:var(--width); height:6px;
- border-inline:1px solid var(--route-color); border-bottom:1px solid var(--route-color); pointer-events:none; }
-.map-edge::after { content:""; position:absolute; right:7px; bottom:-5px; width:9px; height:9px;
- border-top:2px solid var(--route-color); border-right:2px solid var(--route-color); transform:rotate(45deg); }
-.map-edge.reversed::after { right:auto; left:7px; transform:rotate(-135deg); }
-.transferring .map-edge { --route-color:#168064; border-bottom-width:3px; }
-.transferring .map-edge::after { bottom:-6px; border-width:3px; }
-.scanning .map-edge { border-bottom:2px dashed var(--route-color); }
-.held .map-edge { --route-color:#b49a77; border-bottom-style:dotted; }
-.map-route-strip { grid-column:1/-1; grid-row:2; display:flex; gap:.4rem; align-items:center; flex-wrap:wrap;
- justify-content:center; margin:.55rem .4rem 0; }
-.map-route-button { background:#f0f5f1; border-color:transparent; color:#45625b; font-size:.72rem; max-width:22rem; }
-.map-run { display:flex; align-items:center; gap:.27rem; min-width:0; }
-.map-run-button { max-width:17rem; color:#145e4c; border-color:#b2d4c6; font-weight:700; }
-.map-run-button .map-icon { fill:#dcefe6; }
-.map-meter { background:conic-gradient(#087759 var(--done),#dbeae2 0); border-radius:50%;
- width:14px; aspect-ratio:1; flex:none; display:grid; place-items:center; }
-.map-meter::before { content:""; background:white; border-radius:50%; width:8px; aspect-ratio:1; }
-.map-tag { display:inline-block; background:#e9f3ef; border:1px solid #cfdfd9; color:#24594c; border-radius:4px;
- padding:.04rem .36rem; font-weight:650; font-size:.71rem; margin-inline-end:.25rem; overflow-wrap:anywhere; }
-.map-key { display:flex; flex-wrap:wrap; gap:.85rem; padding:.55rem .8rem; color:var(--sub); font-size:.74rem;
- border-top:1px solid #e0e9e4; }
-.map-key span { display:flex; align-items:center; gap:.35rem; }
-.map-swatch { width:17px; border-bottom:1px solid #6a847c; }
-.swatch-active { border-bottom:3px solid #168064; } .swatch-held { border-bottom:1px dotted #a47842; }
-.map-tooltip,#map-inspector { background:#fff; border:1px solid #b9cec6; color:var(--ink); padding:.75rem .9rem;
- border-radius:8px; box-shadow:0 6px 21px #213a3023; }
-.map-tooltip { position:fixed; z-index:5; pointer-events:none; width:min(358px,calc(100vw - 24px)); }
-.map-tooltip [data-control-scope],.map-tooltip button { display:none; }
-#map-inspector { position:relative; margin:0 .7rem .7rem; box-shadow:none; background:#f6faf7; }
+.map-node { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:.45rem;
+ min-width:min(95px,100%); max-width:100%; padding:.65rem .85rem;
+ border:1px solid #acbfb7; border-radius:10px; background:white; box-shadow:0 2px 6px #17372d13;
+ font-size:.85rem; font-weight:680; overflow-wrap:anywhere; }
+.map-node .map-icon { color:#30685b; width:21px; height:21px; }
+.map-node[data-highlight],.map-node[aria-expanded="true"] { border-color:#19866a; background:#e2f4e9;
+ box-shadow:0 0 0 2px #19866a50; color:#064e3d; }
+.map-preview { min-height:3rem; padding:.55rem .85rem; border-top:1px solid #e0e9e4;
+ display:flex; align-items:center; flex-wrap:wrap; gap:.15rem .65rem; font-size:.8rem; color:var(--sub); }
+.map-preview span { overflow-wrap:anywhere; } .map-preview strong { color:var(--ink); }
+.map-route-panel { display:flex; flex-direction:column; min-width:0; border-left:1px solid var(--line); }
+.map-filter { display:flex; align-items:center; gap:.55rem; justify-content:space-between;
+ padding:.45rem .65rem; border-bottom:1px solid #e0e9e4; }
+.map-filter input { min-width:0; width:100%; font-size:.8rem; padding:.33rem .45rem; }
+.map-filter span { flex:none; }
+.map-routes { list-style:none; margin:0; padding:.3rem; max-height:218px; overflow:auto;
+ border-radius:0 0 10px 0; }
+.map-route + .map-route { margin-top:.15rem; }
+.map-route-button { width:100%; display:block; padding:.38rem .55rem; text-align:left; background:#fff;
+ border:1px solid transparent; border-radius:6px; overflow-wrap:anywhere; }
+.map-route-button:hover,.map-route-button[aria-expanded="true"],.map-route-button[data-highlight] {
+ background:#e7f4ed; border-color:#97c3b0; }
+.map-route-button:focus-visible { outline-offset:-2px; }
+.map-route-name { font-size:.82rem; font-weight:650; }
+.map-route-button small { font-size:.74rem; }
+.map-no-routes { padding:.65rem; }
+#map-inspector { position:relative; padding:.75rem .9rem; border-top:1px solid var(--line);
+ border-radius:0 0 11px 11px; background:#f6faf7; }
 .map-close { position:absolute; right:.65rem; top:.5rem; padding:.08rem .5rem; font-size:1.1rem; }
 .map-selection h3 { padding-right:2rem; }
 .map-fields { margin:.45rem 0; display:grid; gap:.2rem; font-size:.78rem; }
-.map-fields div { display:grid; grid-template-columns:minmax(80px,29%) 1fr; gap:.35rem; }
+.map-fields div { display:grid; grid-template-columns:minmax(80px,10em) 1fr; gap:.35rem; }
 .map-fields dt { color:var(--sub); }
 .map-fields dd { margin:0; overflow-wrap:anywhere; }
-.map-tooltip h4,.map-selection h4 { font-size:.78rem; margin:.5rem 0 .15rem; }
-.map-tooltip h4 small,.map-selection h4 small { display:inline; font-weight:400; }
+.map-selection h4 { font-size:.78rem; margin:.5rem 0 .15rem; }
+.map-selection h4 small { display:inline; font-weight:400; }
 .map-arrivals { margin:0; padding:0; list-style:none; font-size:.76rem; }
 .map-arrivals li { display:flex; flex-wrap:wrap; justify-content:space-between; gap:.25rem .7rem; }
 .map-arrivals a { overflow-wrap:anywhere; }
 .map-arrivals time { white-space:nowrap; color:var(--sub); }
 .map-actions { display:flex; align-items:center; flex-wrap:wrap; gap:.6rem; margin-top:.55rem; font-size:.78rem; }
 .map-action { background:#e1eee8; }
-#routes [hidden] { display:none; }
+.map-tag { display:inline-block; background:#e9f3ef; border:1px solid #cfe2d9; color:#285a4d;
+ border-radius:4px; padding:.03rem .35rem; font-size:.74rem; overflow-wrap:anywhere; }
+.transfer-card { min-width:0; border:1px solid var(--line); background:white; border-radius:9px; }
+.transfer-card[data-highlight] { border-color:#398e73; box-shadow:0 0 0 2px #19866a46; }
+.transfer-card summary { display:flex; align-items:center; flex-wrap:wrap; gap:.3rem .6rem; padding:.63rem .85rem;
+ cursor:pointer; border-radius:8px; }
+.transfer-card summary:hover,.transfer-card summary:focus-visible { background:#eef7f1; }
+.transfer-card summary:focus-visible { outline:3px solid #c08816; outline-offset:2px; }
+.transfer-name { font-weight:700; overflow-wrap:anywhere; }
+.transfer-detail-label { margin-left:auto; color:var(--teal); font-size:.78rem; }
+.transfer-detail-label::after { content:" ▾"; }
+.transfer-card details[open] .transfer-detail-label::after { content:" ▴"; }
+.transfer-details { padding:.55rem .85rem .75rem; border-top:1px solid #e0e9e4; }
+.journey { list-style:none; display:flex; flex-wrap:wrap; gap:.42rem; padding:0 .85rem .75rem; margin:0; }
+.journey-stage { flex:1 1 124px; min-width:0; border:1px solid #dfe8e3; border-radius:6px; background:#f6f8f6;
+ padding:.35rem .5rem; overflow-wrap:anywhere; }
+.journey-stage strong { font-size:.83rem; display:block; }
+.journey-stage small { font-size:.72rem; }
+.journey-stage.active { background:#e7f6ec; border-color:#65a68e; }
+.journey-stage.upcoming { border-style:dashed; }
+.stage-status { display:block; font-size:.73rem; font-weight:650; color:var(--sub); }
+.journey-stage.active .stage-status,.journey-stage.completed .stage-status { color:var(--teal); }
+.transfer-card > .map-note { margin:0 .85rem .75rem; }
+#transfer-overview [hidden] { display:none; }
 #recent td:first-child { font-weight:650; }
 #recent .table-scroll { border:1px solid var(--line); border-radius:8px; }
 #recent tbody tr:last-child td { border-bottom:none; }
 #recent .map-note { margin-top:.4rem; }
+@media(max-width:720px) {
+ .map-layout { grid-template-columns:minmax(0,1fr); }
+ .map-graph { border-radius:11px 11px 0 0; min-height:140px; }
+ .map-nodes { gap:1.9rem 1.2rem; padding:2rem .8rem; }
+ .map-node { padding:.5rem .7rem; }
+ .map-route-panel { border-left:0; border-top:1px solid var(--line); }
+ .map-routes { max-height:128px; }
+}
 """
 
 MAP_SCRIPT = r"""
 <script>
 (() => {
-  const map = document.getElementById('routes');
-  const pane = map.querySelector('#map-inspector');
+  const overview = document.getElementById('transfer-overview');
+  const graph = overview.querySelector('.map-graph');
+  const canvas = graph.querySelector('canvas');
+  const context = canvas.getContext('2d');
+  const preview = overview.querySelector('.map-preview');
+  const instruction = preview.firstElementChild.cloneNode(true);
+  const routes = [...overview.querySelectorAll('.map-route-button')];
+  const nodes = [...overview.querySelectorAll('.map-node')];
+  const cards = [...overview.querySelectorAll('.transfer-card')];
+  const routesById = new Map(routes.map(route => [route.dataset.routeId, route]));
+  const cardRoutes = new Map(cards.map(card => [card,
+    new Map(card.dataset.journeyRoutes.split(' ').filter(Boolean).map(entry => {
+      const [id, status] = entry.split(':');
+      return [routesById.get(id), status];
+    }))
+  ]));
+  const search = overview.querySelector('#route-search');
+  const count = overview.querySelector('#route-count');
+  const empty = overview.querySelector('.map-no-routes');
+  const pane = overview.querySelector('#map-inspector');
   const selection = pane.querySelector('.map-selection');
-  const close = pane.querySelector('.map-close');
-  const tooltip = map.querySelector('.map-tooltip');
-  const search = map.querySelector('#route-search');
-  const count = map.querySelector('#route-count');
-  const empty = map.querySelector('.map-no-routes');
-  const rows = [...map.querySelectorAll('.map-row')];
+  let selected, hovered, focused;
+  let highlighted = new Map();
+  const edgeStyles = {
+    base: ['#9eb9af', 1], upcoming: ['#66837b', 1.6], observed: ['#48796d', 1.7],
+    completed: ['#48796d', 1.7], active: ['#08755b', 2.5],
+  };
+
+  function draw() {
+    if (!context) return;
+    const rect = graph.getBoundingClientRect();
+    const scale = window.devicePixelRatio || 1;
+    canvas.width = Math.round(rect.width * scale);
+    canvas.height = Math.round(rect.height * scale);
+    context.scale(scale, scale);
+    const boxes = nodes.map(node => {
+      const box = node.getBoundingClientRect();
+      return {x: box.left + box.width / 2 - rect.left, y: box.top + box.height / 2 - rect.top,
+              w: box.width / 2 + 4, h: box.height / 2 + 4};
+    });
+    function anchor(box, control) {
+      const dx = control.x - box.x;
+      const dy = control.y - box.y;
+      const factor = 1 / Math.max(Math.abs(dx) / box.w, Math.abs(dy) / box.h);
+      return {x: box.x + dx * factor, y: box.y + dy * factor};
+    }
+    function edge(route, status) {
+      const a = boxes[Number(route.dataset.source)];
+      const b = boxes[Number(route.dataset.target)];
+      let control, start, end;
+      if (a === b) {
+        control = {x:a.x, y:a.y - a.h - 32};
+        start = {x:a.x - a.w / 2, y:a.y - a.h};
+        end = {x:a.x + a.w / 2, y:a.y - a.h};
+      } else {
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const size = Math.hypot(dx, dy);
+        const bend = Math.min(93, Math.max(50, size * .29));
+        control = {x: Math.max(6, Math.min(rect.width - 6, (a.x + b.x) / 2 + dy * bend / size)),
+                   y: Math.max(6, Math.min(rect.height - 6, (a.y + b.y) / 2 - dx * bend / size))};
+        start = anchor(a, control);
+        end = anchor(b, control);
+      }
+      const [color, width] = edgeStyles[status];
+      context.strokeStyle = context.fillStyle = color;
+      context.lineWidth = width;
+      context.setLineDash(status === 'upcoming' ? [4, 4] : []);
+      context.beginPath();
+      context.moveTo(start.x, start.y);
+      context.quadraticCurveTo(control.x, control.y, end.x, end.y);
+      context.stroke();
+      const direction = Math.atan2(end.y - control.y, end.x - control.x);
+      const arrow = status === 'base' ? 5 : 8;
+      context.beginPath();
+      context.moveTo(end.x, end.y);
+      context.lineTo(end.x - arrow * Math.cos(direction - .53), end.y - arrow * Math.sin(direction - .53));
+      context.lineTo(end.x - arrow * Math.cos(direction + .53), end.y - arrow * Math.sin(direction + .53));
+      context.fill();
+    }
+    const selectedEdges = new Map();
+    for (const [route, status] of highlighted) {
+      const pair = route.dataset.source + ':' + route.dataset.target;
+      if (!selectedEdges.has(pair) || edgeStyles[status][1] > edgeStyles[selectedEdges.get(pair)[1]][1]) {
+        selectedEdges.set(pair, [route, status]);
+      }
+    }
+    const drawn = new Set(selectedEdges.keys());
+    for (const route of routes) {
+      const {source, target} = route.dataset;
+      const pair = source + ':' + target;
+      if (source !== target && !drawn.has(pair)) {
+        edge(route, 'base');
+        drawn.add(pair);
+      }
+    }
+    for (const [route, status] of selectedEdges.values()) edge(route, status);
+  }
+
+  function update() {
+    const target = hovered || focused || selected;
+    const picked = target?.classList.contains('map-route-button') ? target : undefined;
+    const card = target?.closest('.transfer-card');
+    highlighted = picked ? new Map([[picked, 'active']]) : cardRoutes.get(card) || new Map();
+    const litNodes = new Set([...highlighted.keys()].flatMap(route => [route.dataset.source, route.dataset.target]));
+    if (target?.dataset.nodeId !== undefined) litNodes.add(target.dataset.nodeId);
+    for (const node of nodes) node.toggleAttribute('data-highlight', litNodes.has(node.dataset.nodeId));
+    for (const route of routes) route.toggleAttribute('data-highlight', highlighted.has(route));
+    for (const [run, journey] of cardRoutes) run.toggleAttribute('data-highlight', run === card || journey.has(picked));
+    preview.replaceChildren(picked ? picked.parentElement.querySelector('.map-path').content.cloneNode(true) :
+                                      instruction.cloneNode(true));
+    draw();
+  }
+
+  function deselect(restoreFocus) {
+    if (!selected) return;
+    const previous = selected;
+    selected = undefined;
+    previous.setAttribute('aria-expanded', 'false');
+    pane.hidden = true;
+    selection.replaceChildren();
+    if (restoreFocus) previous.focus({preventScroll:true});
+  }
+  function track(target, focusTarget = target) {
+    target.addEventListener('pointerenter', event => {
+      if (event.pointerType === 'touch') return;
+      hovered = target;
+      update();
+    });
+    target.addEventListener('pointerleave', () => {
+      if (hovered === target) hovered = undefined;
+      update();
+    });
+    focusTarget.addEventListener('focusin', () => {
+      focused = target;
+      hovered = undefined;
+      update();
+    });
+    focusTarget.addEventListener('focusout', event => {
+      if (focused === target && !focusTarget.contains(event.relatedTarget)) focused = undefined;
+      update();
+    });
+  }
+  for (const button of [...nodes, ...routes]) {
+    track(button);
+    button.addEventListener('click', event => {
+      if (selected === button) {
+        deselect(false);
+      } else {
+        deselect(false);
+        selected = button;
+        button.setAttribute('aria-expanded', 'true');
+        selection.replaceChildren(button.nextElementSibling.content.cloneNode(true));
+        pane.hidden = false;
+        if (event.detail === 0) {
+          const heading = selection.querySelector('h3');
+          heading.tabIndex = -1;
+          heading.focus();
+        }
+      }
+      update();
+    });
+  }
+  for (const card of cards) track(card);
+
   search.hidden = false;
   search.addEventListener('input', () => {
     const words = search.value.trim().toLowerCase().split(/\s+/);
     let visible = 0;
-    for (const row of rows) {
-      const name = row.dataset.routeSearch.toLowerCase();
-      row.hidden = !words.every(word => name.includes(word));
-      if (!row.hidden) visible++;
+    for (const route of routes) {
+      const entry = route.parentElement;
+      entry.hidden = !words.every(word => entry.dataset.routeSearch.toLowerCase().includes(word));
+      if (!entry.hidden) visible++;
+      if (entry.hidden && selected === route) deselect(false);
+      if (entry.hidden && hovered === route) hovered = undefined;
+      if (entry.hidden && focused === route) focused = undefined;
     }
-    hidePreview();
-    if (selected && selected.closest('.map-row').hidden) deselect(false);
     empty.hidden = visible > 0;
-    count.textContent = visible === rows.length ? rows.length + ' routes' : visible + ' of ' + rows.length + ' routes';
+    count.textContent = visible === routes.length ? routes.length + ' routes' : visible + ' of ' + routes.length + ' routes';
+    update();
   });
-  let selected;
-  let previewed;
-  function hidePreview() {
-    previewed = undefined;
-    tooltip.hidden = true;
-  }
-  function preview(button) {
-    if (button === selected || button === previewed) return;
-    previewed = button;
-    tooltip.replaceChildren(button.nextElementSibling.content.cloneNode(true));
-    tooltip.hidden = false;
-    const anchor = button.getBoundingClientRect();
-    const top = anchor.bottom + tooltip.offsetHeight + 14 < window.innerHeight
-      ? anchor.bottom + 6 : Math.max(8, anchor.top - tooltip.offsetHeight - 6);
-    tooltip.style.top = top + 'px';
-    tooltip.style.left = Math.max(8, Math.min(anchor.left, window.innerWidth - tooltip.offsetWidth - 8)) + 'px';
-  }
-  function deselect(returnFocus) {
-    if (!selected) return;
-    const previous = selected;
-    previous.setAttribute('aria-expanded', 'false');
-    pane.hidden = true;
-    selection.replaceChildren();
-    if (returnFocus) previous.focus({preventScroll:true});
-    selected = undefined;
-  }
-  for (const button of map.querySelectorAll('.map-select')) {
-    button.addEventListener('pointerenter', event => { if (event.pointerType !== 'touch') preview(button); });
-    button.addEventListener('pointerleave', hidePreview);
-    button.addEventListener('focus', () => preview(button));
-    button.addEventListener('blur', hidePreview);
-    button.addEventListener('click', () => {
-      hidePreview();
-      if (button === selected) {
-        deselect(false);
-        return;
-      }
-      deselect(false);
-      selected = button;
-      button.setAttribute('aria-expanded', 'true');
-      selection.replaceChildren(button.nextElementSibling.content.cloneNode(true));
-      pane.hidden = false;
-      const heading = selection.querySelector('h3');
-      heading.tabIndex = -1;
-      heading.focus({preventScroll:true});
-      pane.scrollIntoView({block:'nearest'});
-    });
-  }
-  close.addEventListener('click', () => deselect(true));
-  map.addEventListener('keydown', event => {
-    if (event.key !== 'Escape') return;
-    hidePreview();
-    if (pane.contains(event.target)) deselect(true);
+  pane.querySelector('.map-close').addEventListener('click', () => { deselect(true); update(); });
+  overview.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && selected) {
+      deselect(pane.contains(event.target));
+      update();
+    }
   });
-  window.addEventListener('scroll', hidePreview, {capture:true, passive:true});
-  window.addEventListener('resize', hidePreview);
+  new ResizeObserver(draw).observe(graph);
+  update();
 })();
 </script>
 """

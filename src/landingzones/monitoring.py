@@ -721,7 +721,7 @@ def _run_state(events, definition, definitions, activity, native_runtime_ids):
     return latest["status"]
 
 
-def _event_summary(events, definitions_by_key, definitions, now, native_runtime_ids):
+def _event_summary(events, definitions_by_key, definitions, now, native_runtime_ids, include_journey):
     latest = events[-1]
     definition = definitions_by_key.get(
         _route_key(latest)
@@ -761,7 +761,7 @@ def _event_summary(events, definitions_by_key, definitions, now, native_runtime_
     tags_value = latest["tags"]
     if not tags_value and definition is not None:
         tags_value = definition["tags"]
-    return {
+    summary = {
         "activity": activity,
         "source_rescan_warning": bool(resolved),
         "deliveries": list(deliveries.values()),
@@ -801,6 +801,17 @@ def _event_summary(events, definitions_by_key, definitions, now, native_runtime_
             latest_failure["message"] if latest_failure is not None else None
         ),
     }
+    if include_journey and any(item["ended_at_utc"] is None and item["observation"] != "stale" for item in activity):
+        stages = {}
+        for event in events:
+            stages[_route_key(event)] = {
+                field: event[field] for field in (
+                    "runtime_id", "system", "transfer_identifier", "source_path",
+                    "destination_path", "status",
+                )
+            }
+        summary["observed_stages"] = list(stages.values())
+    return summary
 
 
 def _never_observed_summary(definition):
@@ -911,6 +922,7 @@ def query_run_summaries(
     reason_codes=None,
     now=None,
     native_runtime_ids=(),
+    include_journey=False,
 ):
     """Query current Transfer Run state plus configured routes never observed."""
     engine = create_monitoring_schema(database_url)
@@ -946,7 +958,7 @@ def query_run_summaries(
         grouped.setdefault(group_key, []).append(event)
 
     summaries = [
-        _event_summary(group_events, definitions_by_key, definitions, now_value, native_runtime_ids)
+        _event_summary(group_events, definitions_by_key, definitions, now_value, native_runtime_ids, include_journey)
         for group_events in grouped.values()
     ]
     summaries.extend(

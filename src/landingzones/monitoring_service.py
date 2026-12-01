@@ -109,7 +109,8 @@ header { background:#163b39; color:#f3faf5; }
 .topbar,main { max-width:1480px; margin:auto; padding:0 clamp(14px,3.3vw,58px); }
 .topbar { min-height:50px; display:flex; align-items:center; justify-content:space-between; gap:1rem; }
 .brand { color:inherit; font-weight:740; text-decoration:none; letter-spacing:.015em; }
-.topbar nav { display:flex; gap:1.1rem; } .topbar nav a { color:#e9f5ee; font-size:.87rem; }
+.topbar nav { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:.3rem 1.1rem; }
+.topbar nav a { color:#e9f5ee; font-size:.87rem; white-space:nowrap; }
 #operator label { display:grid; gap:.25rem; } #operator output { color:var(--teal); }
 #operator [hidden] { display:none; }
 main { padding-bottom:3rem; }
@@ -146,14 +147,15 @@ td { overflow-wrap:anywhere; } td progress { min-width:5rem; }
 @media(max-width:900px) { .run {grid-template-columns:2fr 1.6fr 1fr;} .run .timing,.run .seen {align-self:start;} }
 @media(max-width:600px) { .run {grid-template-columns:1fr 1fr;gap:.65rem;} .run .identity {grid-column:1/-1;}
  .metric {padding:.65rem;} .metric strong {font-size:1.25rem;} .page-heading {align-items:start;flex-direction:column;} .stamp{text-align:left;}
- .topbar nav {gap:.55rem;} .topbar nav a {font-size:.75rem;} }
+ .topbar {align-items:start; padding-block:.55rem;} .brand {white-space:nowrap;}
+ .topbar nav {gap:.25rem .55rem;} .topbar nav a {font-size:.75rem;} }
 """
 
 
 def _page(title, content, queried_at_utc=None, discovery=False, admin=False, admin_available=False):
     stamp = escape(queried_at_utc or _queried_at_utc())
     overview = title == "Landing Zones Transfer Runs"
-    nav = ('<nav aria-label="Run views"><a href="#routes">Map</a><a href="#current">Current runs</a>'
+    nav = ('<nav aria-label="Run views"><a href="#routes">Map</a><a href="#current">Active transfers</a>'
            '<a href="#attention">Needs attention</a><a href="#history">History</a></nav>'
            if overview else '<nav><a href="/">All runs</a></nav>')
     if overview and discovery:
@@ -400,15 +402,17 @@ def _render_runs(
         runs = [run for run in runs if any(search in (str(value or '').casefold()) for value in
                 [run['directory'], run['run_name'], run['system'], run['runtime_id'], run['transfer_identifier'],
                  *(item[key] for item in run['activity'] for key in ('transfer_identifier', 'system'))])]
-    visible_ids = {run['run_id'] for run in runs}
-    diagram = route_map(definitions, all_runs, visible_ids, scheduler, operator, local_runtime_ids,
-                        local_system, map_hosts, admin, _format_bytes, _format_age)
     hidden_runs = [run for run in runs if not (run["directory"] or run["run_name"])]
     visible_runs = runs if show_without_directory else [
         run for run in runs if run["directory"] or run["run_name"]
     ]
+    transfer_runs = [run for run in runs if show_without_directory or run['run_id']
+                     or run['directory'] or run['run_name']]
+    overview = route_map(definitions, all_runs, transfer_runs, scheduler, operator, local_runtime_ids,
+                         local_system, map_hosts, admin, lambda rows: _activity_table(rows, include_package=False))
     hidden_errors = [run for run in hidden_runs if "failed" in run["state"]]
-    active = []
+    active = [item for run in transfer_runs for item in run['activity']
+              if item['ended_at_utc'] is None and item['observation'] != 'stale']
     stale = []
     failed = []
     issues = {}
@@ -449,8 +453,6 @@ def _render_runs(
                     issues[issue] = f"{run_name} · stale {item['phase']}"
                     if issue not in operator['acknowledged']:
                         stale.append((run_name, item))
-                else:
-                    active.append((run_name, item))
         history_warning = 'Warning · Changed source rescanned' if run.get('source_rescan_warning') else ''
         if "failed" in run["state"] and run.get('issue_id'):
             issues[run['issue_id']] = f"{run['run_name'] or run['directory']} · {run['transfer_identifier']}"
@@ -538,7 +540,7 @@ def _render_runs(
     else:
         visibility = "Showing runs with a package name or directory."
     controls = '<p class="muted">{0}</p>'.format(visibility)
-    measured = [a['progress']['rate_bytes_per_second'] for _, a in active if
+    measured = [a['progress']['rate_bytes_per_second'] for a in active if
                 a['phase'] == 'transfer' and a['measurement'] == 'recent' and
                 (a.get('progress') or {}).get('rate_bytes_per_second') is not None]
     speed = _format_bytes(sum(measured)) + '/s' if measured else '—'
@@ -546,7 +548,6 @@ def _render_runs(
                f'<div class="metric"><span>Failed runs / stale attempts</span><strong>{len(failed)} / {len(stale)}</strong></div>'
                f'<div class="metric" title="Sum of recent measured payload rates across {len(measured)} attempts">'
                f'<span>Measured payload rate</span><strong>{speed}</strong></div></div>')
-    current = ''.join(_run_card(name, item, now) for name, item in active)
     attention = ''.join(_run_card(name, item, now) for name, item in stale)
     if failed:
         attention += '<ul class="alerts">' + ''.join(
@@ -565,10 +566,8 @@ def _render_runs(
                    + '</section>' + NOTIFICATION_SCRIPT)
     administration = admin_controls(routes, all_runs, issues, operator, local_system) if admin else ''
     return _page(
-        "Landing Zones Transfer Runs", _search_form(query_string, tags, admin) + diagram +
+        "Landing Zones Transfer Runs", _search_form(query_string, tags, admin) + overview +
         recent_completions(runs, now) + _heartbeat_section(heartbeats) + administration + metrics + notices +
-        '<section id="current"><h2>Current runs</h2><div class="run-list">' +
-        (current or '<p class="empty">No current attempts reported.</p>') + '</div></section>' +
         '<section id="attention"><h2>Needs attention</h2><div class="run-list">' +
         (attention or '<p class="empty">No failed runs or stale attempts in this view.</p>') + '</div></section>' +
         _scheduler_section(scheduler) + '<section id="history"><h2>Run history</h2>' + controls +
@@ -759,6 +758,7 @@ class MonitoringApplication:
             runs = query_run_summaries(
                 self.database_url,
                 native_runtime_ids=self.scheduler_runtime_ids,
+                include_journey=True,
                 **{key: values for key, values in filters.items() if key != 'tags'},
             )
             all_definitions = query_route_definitions(self.database_url)
