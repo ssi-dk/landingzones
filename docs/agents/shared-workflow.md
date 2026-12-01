@@ -38,6 +38,12 @@ account, select a preference profile, or grant permission for account actions.
 
 ## One owning task
 
+A request to run, check, or fix something authorizes that work. Get explicit
+user consent before creating a separate wiki task, GitHub issue, project card,
+or checklist item. A direct request to create an item supplies consent for that
+item. Handle one-off commands in chat or the existing runbook and record their
+results with the existing owner when useful.
+
 Follow explicit task instructions. Otherwise, continue an existing task in its
 current tracker even if personal preferences differ. Search relevant existing
 records before creating new work; do not migrate or duplicate tasks implicitly.
@@ -173,9 +179,21 @@ parity and test/production configuration differences separately, including
 production capabilities not exercised by the test configuration.
 
 For flows with all four inventories, rehearse `docker_test`, obtain operator
-acceptance in server `test`, rehearse production configuration in `docker_prod`,
-then perform user-operated `prod` cutover and acceptance. Carry the reviewed
-candidate forward and record checks for the changed configuration/capabilities.
+acceptance in server `test`, and rehearse production configuration in
+`docker_prod`. Carry the reviewed candidate forward and record checks for the
+changed configuration and capabilities.
+
+Stage and verify candidates as soon as their inputs and prerequisites are
+ready. Keep each alternative for a flow and environment in its own inactive
+versioned runtime with a distinct deployment ID and verification record.
+Staging leaves live services, routes, schedules and shared state undisturbed.
+
+Treat activation as a separately invoked action at the agreed cutover.
+Identify the target environment, exact staged deployment ID and expected
+current deployment before changing live controls. The operator performs
+server cutover and acceptance. Label preparation, activation and live
+verification explicitly by environment in runbooks, with a stop point after
+staging.
 
 Assign the process owner before selecting implementation files. App repositories
 own software behavior, data formats, supported interfaces, packaging and tests.
@@ -384,6 +402,11 @@ new candidate and acceptance. App-owned release workflows implement explicit
 promotion without a tag-triggered replacement build. Consuming deploy flows pin
 the exact source, platform and digest; their environment-specific acceptance is
 separate from product release acceptance.
+
+After successful live acceptance in `prod`, set or move the artifact's
+`prod` tag to the exact digest in the accepted deployment receipt. This
+post-deployment metadata change uses the existing artifact bytes. Verify the
+tag resolves to the accepted digest and retain immutable pins for deployments.
 
 Program release artifacts contain programs plus integrity/provenance sidecars;
 keep runtime backups and credentials in approved private storage. The deployment
