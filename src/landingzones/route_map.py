@@ -197,6 +197,13 @@ def _configured_successors(routes, endpoints):
     }
 
 
+def _stage_endpoints(stage, endpoints, aliases):
+    if stage['source_path'] and stage['destination_path']:
+        return (_endpoint(stage['source_path'], stage['system'], aliases),
+                _endpoint(stage['destination_path'], stage['system'], aliases))
+    return endpoints.get(_route_key(stage))
+
+
 def _run_journey(run, endpoints, successors, aliases):
     attempts = defaultdict(list)
     for attempt in run['activity']:
@@ -206,10 +213,7 @@ def _run_journey(run, endpoints, successors, aliases):
     for stage in run.get('observed_stages', ()):
         key = _route_key(stage)
         visited.add(key)
-        pair = endpoints.get(key)
-        if stage['source_path'] and stage['destination_path']:
-            pair = (_endpoint(stage['source_path'], stage['system'], aliases),
-                    _endpoint(stage['destination_path'], stage['system'], aliases))
+        pair = _stage_endpoints(stage, endpoints, aliases)
         live = [attempt for attempt in attempts[key] if _active(attempt)]
         if live:
             status = 'active'
@@ -270,14 +274,14 @@ def _active_transfers(runs, endpoints, successors, aliases, route_ids, routes, a
         card_id = f'transfer-{len(cards)}'
         stages = ''.join(_stage_html(*item) for item in journey)
         matches = []
-        arrows = set()
-        for key, pair, status, _, _ in journey:
+        arrows = defaultdict(list)
+        for key, pair, status, phase, _ in journey:
             if key in route_ids and pair == endpoints[key]:
                 matches.append(f'{route_ids[key]}:{status}')
                 if status == 'active':
-                    arrows.add((pair[0][0], pair[1][0]))
+                    arrows[pair[0][0], pair[1][0]].append(phase)
         for arrow in sorted(arrows):
-            arrow_runs[arrow].append((card_id, name))
+            arrow_runs[arrow].append((card_id, name, ' · '.join(dict.fromkeys(arrows[arrow]))))
         detail = activity_table([(name, attempt) for attempt in live])
         actions = _run_link(run, 'Open run timeline') if run['run_id'] else ''
         if admin and run['run_id']:
@@ -307,14 +311,39 @@ def _active_transfers(runs, endpoints, successors, aliases, route_ids, routes, a
     return current, arrow_runs
 
 
-def _arrow_labels(arrow_runs, nodes):
+def _completed_arrow_runs(runs, endpoints, aliases):
+    configured_arrows = {(source[0], target[0]) for source, target in endpoints.values()}
+    completed = defaultdict(dict)
+    for run in runs:
+        if not run['run_id'] or run['state'] != 'completed' or any(_active(item) for item in run['activity']):
+            continue
+        for stage in run.get('observed_stages', ()):
+            if stage['status'] not in ('delivered', 'completed'):
+                continue
+            pair = _stage_endpoints(stage, endpoints, aliases)
+            if pair and (arrow := (pair[0][0], pair[1][0])) in configured_arrows:
+                completed[arrow][run['run_id']] = run['completed_at_utc'], run
+    return completed
+
+
+def _arrow_labels(arrow_runs, completed_runs, nodes):
     stacks = []
-    for (source, target), runs in arrow_runs.items():
+    for source, target in sorted(arrow_runs.keys() | completed_runs.keys()):
+        runs = arrow_runs.get((source, target), ())
+        completed = completed_runs.get((source, target), {})
         edge = f'{nodes[source]}:{nodes[target]}'
-        direction = escape(f'{source} → {target}')
-        items = ''.join(f'<li><a class="map-edge-run" href="#{card_id}">{escape(name)}</a></li>'
-                        for card_id, name in runs)
-        stacks.append(f'<ul class="map-edge-stack" data-edge="{edge}" aria-label="{direction}">'
+        direction = f'{source} → {target}'
+        items = ''.join(f'<li><a class="map-edge-run" href="#{card_id}">{escape(name)}</a>'
+                        f'<small class="map-edge-phase">{escape(phase)}</small></li>'
+                        for card_id, name, phase in runs)
+        if completed:
+            label = f'{len(completed)} completed'
+            history = '<h4>Runs completed in the last 24 hours <small>UTC</small></h4>' + _route_history(completed.values())
+            items += '<li>' + _inspect_button(direction + ' · ' + label, history, label, 'map-edge-completed',
+                                              f' data-edge="{edge}"') + '</li>'
+        state = 'running' if runs else 'completed'
+        stacks.append(f'<ul class="map-edge-stack" data-edge="{edge}" data-state="{state}" '
+                      f'aria-label="{escape(direction)}">'
                       f'{items}</ul>')
     return ''.join(stacks)
 
@@ -389,11 +418,12 @@ def route_map(definitions, all_runs, visible_runs, scheduler, controls, local_ru
     buttons = ''.join(_node(label, configured.get(label, 'server'), index, latest(host_arrivals[label]))
                       for label, index in nodes.items())
     return (
-        '<div id="transfer-overview"><section id="routes"><div class="map-heading"><h2>Route map</h2></div>'
+        '<div id="transfer-overview"><section id="routes"><div class="map-heading"><h2>Route map</h2>'
+        '<span>Active transfers · Completed runs in the last 24 hours</span></div>'
         '<div class="map-shell"><div class="map-layout"><div class="map-diagram">'
         '<div class="map-graph" role="group" aria-label="Connected systems">'
         f'<canvas class="map-connections" aria-hidden="true"></canvas><div class="map-nodes">{buttons}</div>'
-        + _arrow_labels(arrow_runs, nodes) + '</div>'
+        + _arrow_labels(arrow_runs, _completed_arrow_runs(visible_runs, endpoints, aliases), nodes) + '</div>'
         '<div class="map-preview"><span>Choose a route to see its source and destination.</span></div></div>'
         '<div class="map-route-panel"><div class="map-filter">'
         '<input id="route-search" type="search" aria-label="Find a route" placeholder="Find a route" hidden>'

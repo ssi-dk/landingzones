@@ -3,7 +3,7 @@
 """SQLAlchemy persistence and query boundaries for Transfer Event monitoring."""
 
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import csv
 import json
 import math
@@ -801,7 +801,11 @@ def _event_summary(events, definitions_by_key, definitions, now, native_runtime_
             latest_failure["message"] if latest_failure is not None else None
         ),
     }
-    if include_journey and any(item["ended_at_utc"] is None and item["observation"] != "stale" for item in activity):
+    recently_completed = (include_journey and state == 'completed'
+                          and now - timedelta(hours=24) <= _parse_event_time(latest['event_time_utc']) <= now)
+    if include_journey and (recently_completed or any(
+        item['ended_at_utc'] is None and item['observation'] != 'stale' for item in activity
+    )):
         stages = {}
         for event in events:
             stages[_route_key(event)] = {

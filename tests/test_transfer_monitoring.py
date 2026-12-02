@@ -1760,6 +1760,8 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
     ])
     current = datetime.now(timezone.utc).replace(microsecond=0)
     flight_id = str(uuid.uuid4())
+    completed_id = str(uuid.uuid4())
+    failed_id = str(uuid.uuid4())
 
     def event(route, run_id, name, status, phase, age, tag, extra=None):
         return create_transfer_event(
@@ -1778,6 +1780,11 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
         event(parallel, str(uuid.uuid4()), "panel & parallel", "started", "cleanup", timedelta(seconds=5), "priority"),
         event(inbound, str(uuid.uuid4()), "panel-return", "started", "transfer", timedelta(seconds=4), "return"),
         event(inbound, str(uuid.uuid4()), "panel-stale", "started", "transfer", timedelta(minutes=3), "priority"),
+        event(pull, completed_id, "completed-map-run", "completed", "cleanup", timedelta(hours=2), "resolved"),
+        event(push, completed_id, "completed-map-run", "completed", "cleanup", timedelta(hours=1), "resolved"),
+        event(finish, completed_id, "completed-map-run", "completed", "cleanup", timedelta(minutes=30), "resolved"),
+        event(pull, failed_id, "failed-map-run", "completed", "cleanup", timedelta(minutes=12), "resolved"),
+        event(push, failed_id, "failed-map-run", "failed", "promotion", timedelta(minutes=10), "resolved"),
         event(finish, str(uuid.uuid4()), "recent-panel", "completed", "cleanup", timedelta(hours=47), "archive"),
         event(finish, str(uuid.uuid4()), "older-panel", "completed", "cleanup", timedelta(hours=49), "archive"),
     ]
@@ -1810,10 +1817,18 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
     labels = diagram.split('<ul class="map-edge-stack" data-edge="1:3"', 1)[1].split('</ul>', 1)[0]
     assert labels.count('class="map-edge-run"') == 2
     assert '>panel-flight</a>' in labels and '>panel &amp; parallel</a>' in labels
+    assert 'class="map-edge-phase">Transferring</small>' in labels
+    assert 'class="map-edge-phase">Source cleanup</small>' in labels
     assert 'panel-return' not in labels
+    assert 'aria-label="Calc → SSI Compute · 1 completed"' in labels
+    assert f'href="/runs/{completed_id}">completed-map-run</a>' in labels
+    assert 'failed-map-run' not in labels
     reverse_labels = diagram.split('<ul class="map-edge-stack" data-edge="3:1"', 1)[1].split('</ul>', 1)[0]
     assert reverse_labels.count('class="map-edge-run"') == 1 and '>panel-return</a>' in reverse_labels
-    assert diagram.count('class="map-edge-stack"') == 2
+    assert 'aria-label="Sequencers → Calc · 1 completed"' in diagram
+    assert 'aria-label="SSI Compute → SSI Compute · 1 completed"' in diagram
+    assert diagram.count('class="map-edge-stack"') == 4
+    assert 'Completed runs in the last 24 hours' in diagram
     assert active.count('class="transfer-card"') == 3
     assert 'aria-label="25.0% transferred"' in active
     journey = active.split('>panel-flight</span>', 1)[1].split('<ol class="journey"', 1)[1].split("</ol>", 1)[0]

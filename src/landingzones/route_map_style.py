@@ -30,6 +30,10 @@ MAP_CSS = """
 .map-edge-run { display:block; padding:.15rem .48rem; background:#e9f6ee; border:1px solid #9dc9b7;
  border-radius:5px; font-size:.72rem; line-height:1.35; font-weight:650; overflow-wrap:anywhere; text-decoration:none; }
 .map-edge-run:hover,.map-edge-run[data-highlight] { background:#cff0dd; border-color:#399276; text-decoration:underline; }
+.map-edge-phase { color:#285a4d; text-align:center; font-size:.66rem; line-height:1.35; }
+.map-edge-completed { display:block; padding:.15rem .48rem; background:#fff; border:1px solid #9dc9b7;
+ border-radius:5px; font-size:.72rem; color:#285a4d; font-weight:650; white-space:nowrap; }
+.map-edge-completed:hover,.map-edge-completed[aria-expanded="true"] { background:#e2f4e9; border-color:#399276; }
 .map-preview { min-height:3rem; padding:.55rem .85rem; border-top:1px solid #e0e9e4;
  display:flex; align-items:center; flex-wrap:wrap; gap:.15rem .65rem; font-size:.8rem; color:var(--sub); }
 .map-preview span { overflow-wrap:anywhere; } .map-preview strong { color:var(--ink); }
@@ -149,6 +153,7 @@ MAP_SCRIPT = r"""
   const cards = [...overview.querySelectorAll('.transfer-card')];
   const stacks = new Map([...graph.querySelectorAll('.map-edge-stack')].map(stack => [stack.dataset.edge, stack]));
   const links = [...graph.querySelectorAll('.map-edge-run')];
+  const completedButtons = [...graph.querySelectorAll('.map-edge-completed')];
   const linkCards = new Map(links.map(link => [link, document.getElementById(link.hash.slice(1))]));
   const edgeKey = route => route.dataset.source + ':' + route.dataset.target;
   const routesById = new Map(routes.map(route => [route.dataset.routeId, route]));
@@ -237,7 +242,7 @@ MAP_SCRIPT = r"""
       context.lineTo(end.x - arrow * Math.cos(direction + .53), end.y - arrow * Math.sin(direction + .53));
       context.fill();
     }
-    const selectedEdges = new Map([...stacks.keys()].map(key => [key, [edgeRoutes.get(key), 'running']]));
+    const selectedEdges = new Map([...stacks].map(([key, stack]) => [key, [edgeRoutes.get(key), stack.dataset.state]]));
     for (const [route, status] of highlighted) {
       const pair = edgeKey(route);
       if (!selectedEdges.has(pair) || edgeStyles[status][1] > edgeStyles[selectedEdges.get(pair)[1]][1]) {
@@ -301,6 +306,7 @@ MAP_SCRIPT = r"""
     }
     const litNodes = new Set([...highlighted.keys()].flatMap(route => [route.dataset.source, route.dataset.target]));
     if (target?.dataset.nodeId !== undefined) litNodes.add(target.dataset.nodeId);
+    if (target?.dataset.edge) for (const id of target.dataset.edge.split(':')) litNodes.add(id);
     for (const node of nodes) node.toggleAttribute('data-highlight', litNodes.has(node.dataset.nodeId));
     for (const route of routes) route.toggleAttribute('data-highlight', highlighted.has(route));
     for (const [run, journey] of cardRoutes) run.toggleAttribute('data-highlight', run === card || journey.has(picked));
@@ -341,7 +347,7 @@ MAP_SCRIPT = r"""
       update();
     });
   }
-  for (const button of [...nodes, ...routes]) {
+  for (const button of [...nodes, ...routes, ...completedButtons]) {
     track(button);
     button.addEventListener('click', event => {
       if (selected === button) {
@@ -356,6 +362,8 @@ MAP_SCRIPT = r"""
           const heading = selection.querySelector('h3');
           heading.tabIndex = -1;
           heading.focus();
+        } else if (button.dataset.edge) {
+          pane.scrollIntoView({block:'nearest'});
         }
       }
       update();
