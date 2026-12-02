@@ -5,26 +5,50 @@ MAP_CSS = """
 .map-heading h2 { margin:0; font-size:1.22rem; }
 .map-heading > span,.map-filter,.map-note { color:var(--sub); font-size:.8rem; }
 .map-shell { background:#fff; border:1px solid var(--line); border-radius:12px; }
-.map-graph { position:relative;
+.map-flow-scroll { overflow-x:auto; border-radius:11px; }
+.map-flow { min-width:var(--map-width); padding:1rem; }
+.map-flow-grid { display:grid; grid-template-columns:var(--map-tracks); gap:.45rem; }
+.map-flow-top { align-items:start; border-radius:8px;
  background:radial-gradient(circle,#d4e4dc 1px,transparent 1px) #f6f9f7;
- background-size:16px 16px; border-radius:11px 11px 0 0; }
-.map-connections { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
-.map-nodes { position:relative; display:grid; align-items:center; grid-template-columns:minmax(0,1fr);
- min-height:clamp(340px,52vh,620px); padding:3.5rem clamp(1rem,5vw,4rem); }
-.map-nodes.with-sequencers { grid-template-columns:minmax(0,max-content) minmax(0,1fr);
- column-gap:min(var(--map-step-gap,5rem),24%); }
-.map-sequencers { display:flex; flex-direction:column; gap:1.75rem; align-items:stretch; }
-.map-systems { display:flex; flex-wrap:wrap; justify-content:center; align-items:center;
- gap:4.5rem min(var(--map-step-gap,5rem),max(1.5rem,calc(100% - 14rem))); }
+ background-size:16px 16px; }
+.map-flow-step { display:grid; gap:.3rem; min-width:0; }
 .map-icon { display:block; flex:none; width:16px; height:16px; }
-.map-node { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:.45rem;
- min-width:min(95px,100%); max-width:100%; padding:.65rem .85rem;
- border:1px solid #acbfb7; border-radius:10px; background:white; box-shadow:0 2px 6px #17372d13;
- font-size:.85rem; font-weight:680; overflow-wrap:anywhere; }
-.map-node .map-icon { color:#30685b; width:21px; height:21px; }
-.map-node[data-highlight],.map-node[aria-expanded="true"] { border-color:#19866a; background:#e2f4e9;
- box-shadow:0 0 0 2px #19866a50; color:#064e3d; }
-.map-preview { min-height:2.6rem; padding:.45rem .85rem; border-top:1px solid #e0e9e4;
+.map-node { display:flex; align-items:center; justify-content:center; gap:.4rem; width:100%;
+ padding:.55rem .4rem; border:1px solid #acbfb7; border-radius:8px; background:white;
+ font-size:.84rem; font-weight:680; }
+.map-node span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.map-node .map-icon { color:var(--teal); }
+.map-node[data-highlight],.map-node[aria-expanded="true"] { border-color:#19866a; background:#e2f4e9; }
+.map-flow-arrow { position:relative; border:1px solid #d5dad8; border-radius:6px; background:#f0f2f1;
+ color:#5c6965; text-align:center; font-size:.78rem; padding:.63rem .32rem .25rem; overflow-wrap:anywhere; }
+.map-flow-arrow small { font-size:.68rem; }
+.map-flow-arrow.active { background:#fff3d4; color:#825917; border-color:#d6b96b; }
+.map-flow-arrow.completed { background:#e6f4ea; color:#09634e; border-color:#a3c8b3; }
+.map-flow-arrow[data-direction="local"] { padding:.24rem .32rem; }
+.map-flow-arrow:not([data-direction="local"])::before { content:""; position:absolute;
+ inset:.33rem .58rem auto; border-top:2px solid currentColor; }
+.map-flow-arrow:not([data-direction="local"])::after { content:""; position:absolute; width:.38rem;
+ height:.38rem; top:.18rem; right:.49rem; border:solid currentColor;
+ border-width:2px 2px 0 0; transform:rotate(45deg); }
+.map-flow-arrow[data-direction="reverse"]::after { right:auto; left:.49rem; transform:rotate(225deg); }
+.map-flow-arrow.idle::before,.map-flow-arrow.idle::after { opacity:.5; }
+.map-flow > section { border-top:1px solid var(--line); margin-top:.85rem; padding-top:.05rem; scroll-margin-top:.6rem; }
+.map-flow > section .map-heading { margin:.6rem 0 .45rem; }
+.map-flow-runs { display:grid; align-content:start; gap:.3rem; min-width:0; list-style:none; margin:0; padding:0; }
+.map-transfer { min-width:0; border:1px solid #dce5e0; border-left:3px solid #9abb9f;
+ border-radius:6px; padding:.32rem .45rem; background:var(--panel); font-size:.78rem; overflow-wrap:anywhere; }
+.map-transfer.active { border-left-color:#d6b96b; padding:0; }
+.map-transfer a { font-weight:650; }
+.map-transfer small { font-size:.7rem; }
+.map-transfer summary { cursor:pointer; padding:.32rem .45rem; }
+.map-transfer summary small { margin-top:.08rem; }
+.map-transfer-details { padding:.35rem .45rem; border-top:1px solid var(--line); }
+.map-transfer .journey { display:grid; padding:0 0 .35rem; }
+.map-transfer .map-note { margin:0 0 .35rem; }
+.map-flow-step[data-highlight],.map-flow-runs[data-highlight] {
+ outline:2px solid #19866a55; outline-offset:2px; border-radius:6px;
+}
+.map-preview { min-height:2.6rem; padding:.45rem .85rem; border-bottom:1px solid #e0e9e4;
  display:flex; align-items:center; flex-wrap:wrap; gap:.15rem .65rem; font-size:.8rem; color:var(--sub); }
 .map-preview span { overflow-wrap:anywhere; } .map-preview strong { color:var(--ink); }
 .map-route-picker { position:relative; }
@@ -53,8 +77,8 @@ MAP_CSS = """
 .map-route-name { font-size:.82rem; font-weight:650; }
 .map-route-button small { font-size:.74rem; }
 .map-no-routes { padding:.65rem; }
-#map-inspector { position:relative; padding:.75rem .9rem; border-top:1px solid var(--line);
- border-radius:0 0 11px 11px; background:#f6faf7; }
+#map-inspector { position:relative; padding:.75rem .9rem; border-bottom:1px solid var(--line);
+ border-radius:11px 11px 0 0; background:#f6faf7; }
 .map-close { position:absolute; right:.65rem; top:.5rem; padding:.08rem .5rem; font-size:1.1rem; }
 .map-selection h3 { padding-right:2rem; }
 .map-fields { margin:.45rem 0; display:grid; gap:.2rem; font-size:.78rem; }
@@ -69,26 +93,9 @@ MAP_CSS = """
 .map-arrivals time { white-space:nowrap; color:var(--sub); }
 .map-actions { display:flex; align-items:center; flex-wrap:wrap; gap:.6rem; margin-top:.55rem; font-size:.78rem; }
 .map-action { background:#e1eee8; }
-.map-section-tools { display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:.25rem .75rem;
- color:var(--sub); font-size:.8rem; }
-.map-layer { display:inline-flex; align-items:center; gap:.35rem; cursor:pointer; }
-.map-layer input { width:auto; margin:0; accent-color:var(--teal); }
-.map-layer-line { width:1rem; border-top:2px solid #08755b; }
-.map-layer-line.completed { border-top:2px dashed #527983; }
 .map-tag { display:inline-block; background:#e9f3ef; border:1px solid #cfe2d9; color:#285a4d;
  border-radius:4px; padding:.03rem .35rem; font-size:.74rem; overflow-wrap:anywhere; }
-.transfer-card { min-width:0; border:1px solid var(--line); background:white; border-radius:9px; }
-.transfer-card[data-highlight] { border-color:#398e73; box-shadow:0 0 0 2px #19866a46; }
-.transfer-card summary { display:flex; align-items:center; flex-wrap:wrap; gap:.3rem .6rem; padding:.63rem .85rem;
- cursor:pointer; border-radius:8px; }
-.transfer-card summary:hover,.transfer-card summary:focus-visible { background:#eef7f1; }
-.transfer-card summary:focus-visible { outline:3px solid #c08816; outline-offset:2px; }
-.transfer-name { font-weight:700; overflow-wrap:anywhere; }
 .run-route-group { font-size:.73rem; font-weight:400; overflow-wrap:anywhere; }
-.transfer-detail-label { margin-left:auto; color:var(--teal); font-size:.78rem; }
-.transfer-detail-label::after { content:" ▾"; }
-.transfer-card details[open] .transfer-detail-label::after { content:" ▴"; }
-.transfer-details { padding:.55rem .85rem .75rem; border-top:1px solid #e0e9e4; }
 .journey { list-style:none; display:flex; flex-wrap:wrap; gap:.42rem; padding:0 .85rem .75rem; margin:0; }
 .journey-stage { flex:1 1 124px; min-width:0; border:1px solid #dfe8e3; border-radius:6px; background:#f6f8f6;
  padding:.35rem .5rem; overflow-wrap:anywhere; }
@@ -130,47 +137,17 @@ MAP_CSS = """
   border-top:0; border-left:2px solid currentColor; margin:0; }
  .detail-edge .detail-hop::after { inset:auto auto .3rem .65rem; transform:rotate(135deg); }
 }
-.transfer-card .map-note { margin:0 .85rem .75rem; }
 #transfer-overview [hidden] { display:none; }
-#recent td:first-child { font-weight:650; }
-#recent .table-scroll { border:1px solid var(--line); border-radius:8px; }
-#recent tbody tr:last-child td { border-bottom:none; }
-#recent tr[data-highlight] { background:#e7f2ef; }
-#current,#recent { margin-top:1.8rem; }
-@media(max-width:720px) {
- .map-nodes { min-height:clamp(280px,49vh,480px); padding:3rem .8rem; }
- .map-nodes.with-sequencers { column-gap:min(var(--map-step-gap,5rem),14%); }
- .map-systems { row-gap:3.5rem; }
- .map-node { padding:.5rem .7rem; }
-}
 """
 
 MAP_SCRIPT = r"""
 <script>
 (() => {
   const overview = document.getElementById('transfer-overview');
-  const graph = overview.querySelector('.map-graph');
-  const canvas = graph.querySelector('canvas');
-  const context = canvas.getContext('2d');
   const preview = overview.querySelector('.map-preview');
-  const instruction = preview.firstElementChild.cloneNode(true);
   const routes = [...overview.querySelectorAll('.map-route-button')];
   const nodes = [...overview.querySelectorAll('.map-node')];
-  const cards = [...overview.querySelectorAll('[data-journey-routes]')];
-  const layers = [...overview.querySelectorAll('[data-map-layer]')];
-  const edgeKey = route => route.dataset.source + ':' + route.dataset.target;
-  const routesById = new Map(routes.map(route => [route.dataset.routeId, route]));
-  const cardRoutes = new Map(cards.map(card => [card,
-    new Map(card.dataset.journeyRoutes.split(' ').filter(Boolean).map(entry => {
-      const [id, status] = entry.split(':');
-      return [routesById.get(id), status];
-    }))
-  ]));
-  const layerRoutes = new Map(layers.map(layer => [layer, [...cardRoutes].flatMap(([card, journey]) => {
-    const state = layer.dataset.mapLayer;
-    if (card.closest('section').id !== (state === 'active' ? 'current' : 'recent')) return [];
-    return [...journey].filter(([, status]) => status === state);
-  })]));
+  const cells = [...overview.querySelectorAll('[data-map-step]')];
   const search = overview.querySelector('#route-search');
   const routeGroups = [...overview.querySelectorAll('.map-route-group')];
   const count = overview.querySelector('#route-count');
@@ -178,109 +155,19 @@ MAP_SCRIPT = r"""
   const pane = overview.querySelector('#map-inspector');
   const selection = pane.querySelector('.map-selection');
   let selected, hovered, focused;
-  let highlighted = new Map();
-  const edgeStyles = {
-    base: ['#9eb9af', 1], upcoming: ['#66837b', 1.6], observed: ['#48796d', 1.7],
-    completed: ['#527983', 2], active: ['#08755b', 2.8],
-  };
-
-  if (context && routes.length) {
-    const names = routes.map(route => route.querySelector('.map-route-name'));
-    const font = getComputedStyle(names[0]);
-    context.font = `${font.fontWeight} ${font.fontSize} ${font.fontFamily}`;
-    const width = Math.max(...names.map(name => context.measureText(name.textContent).width));
-    graph.style.setProperty('--map-step-gap', `${Math.ceil(width) + 32}px`);
-  }
-
-  function draw() {
-    if (!context) return;
-    const rect = graph.getBoundingClientRect();
-    const scale = window.devicePixelRatio || 1;
-    canvas.width = Math.round(rect.width * scale);
-    canvas.height = Math.round(rect.height * scale);
-    context.scale(scale, scale);
-    const boxes = nodes.map(node => {
-      const box = node.getBoundingClientRect();
-      return {x: box.left + box.width / 2 - rect.left, y: box.top + box.height / 2 - rect.top,
-              w: box.width / 2 + 4, h: box.height / 2 + 4};
-    });
-    function anchor(box, control) {
-      const dx = control.x - box.x;
-      const dy = control.y - box.y;
-      const factor = 1 / Math.max(Math.abs(dx) / box.w, Math.abs(dy) / box.h);
-      return {x: box.x + dx * factor, y: box.y + dy * factor};
-    }
-    function edge(route, status) {
-      const { source, target } = route.dataset;
-      const a = boxes[Number(source)];
-      const b = boxes[Number(target)];
-      let control, start, end;
-      if (a === b) {
-        control = {x:a.x, y:a.y + a.h + 32};
-        start = {x:a.x - a.w / 2, y:a.y + a.h};
-        end = {x:a.x + a.w / 2, y:a.y + a.h};
-      } else {
-        const dx = b.x - a.x;
-        const dy = b.y - a.y;
-        const size = Math.hypot(dx, dy);
-        const bend = Math.min(88, Math.max(36, size * .21));
-        control = {x: Math.max(6, Math.min(rect.width - 6, (a.x + b.x) / 2 + dy * bend / size)),
-                   y: Math.max(6, Math.min(rect.height - 6, (a.y + b.y) / 2 - dx * bend / size))};
-        start = anchor(a, control);
-        end = anchor(b, control);
-      }
-      const [color, width] = edgeStyles[status];
-      context.strokeStyle = context.fillStyle = color;
-      context.lineWidth = width;
-      context.setLineDash(status === 'completed' ? [7, 4] : status === 'upcoming' ? [3, 5] : []);
-      context.beginPath();
-      context.moveTo(start.x, start.y);
-      context.quadraticCurveTo(control.x, control.y, end.x, end.y);
-      context.stroke();
-      const direction = Math.atan2(end.y - control.y, end.x - control.x);
-      const arrow = status === 'base' ? 5 : 8;
-      context.beginPath();
-      context.moveTo(end.x, end.y);
-      context.lineTo(end.x - arrow * Math.cos(direction - .53), end.y - arrow * Math.sin(direction - .53));
-      context.lineTo(end.x - arrow * Math.cos(direction + .53), end.y - arrow * Math.sin(direction + .53));
-      context.fill();
-    }
-    const selectedEdges = new Map();
-    function selectEdge(route, status) {
-      const pair = edgeKey(route);
-      if (!selectedEdges.has(pair) || edgeStyles[status][1] > edgeStyles[selectedEdges.get(pair)[1]][1]) {
-        selectedEdges.set(pair, [route, status]);
-      }
-    }
-    for (const [layer, journey] of layerRoutes) {
-      if (layer.checked) for (const [route, status] of journey) selectEdge(route, status);
-    }
-    for (const [route, status] of highlighted) selectEdge(route, status);
-    const drawn = new Set(selectedEdges.keys());
-    for (const route of routes) {
-      const {source, target} = route.dataset;
-      const pair = source + ':' + target;
-      if (source !== target && !drawn.has(pair)) {
-        edge(route, 'base');
-        drawn.add(pair);
-      }
-    }
-    for (const [route, status] of selectedEdges.values()) edge(route, status);
-  }
 
   function update() {
     const target = hovered || focused || selected;
-    const picked = target?.classList.contains('map-route-button') ? target : undefined;
-    const card = target?.closest('[data-journey-routes]');
-    highlighted = picked ? new Map([[picked, 'active']]) : cardRoutes.get(card) || new Map();
-    const litNodes = new Set([...highlighted.keys()].flatMap(route => [route.dataset.source, route.dataset.target]));
-    if (target?.dataset.nodeId !== undefined) litNodes.add(target.dataset.nodeId);
-    for (const node of nodes) node.toggleAttribute('data-highlight', litNodes.has(node.dataset.nodeId));
-    for (const route of routes) route.toggleAttribute('data-highlight', highlighted.has(route));
-    for (const [run, journey] of cardRoutes) run.toggleAttribute('data-highlight', run === card || journey.has(picked));
-    preview.replaceChildren(picked ? picked.parentElement.querySelector('.map-path').content.cloneNode(true) :
-                                      instruction.cloneNode(true));
-    draw();
+    const route = target?.classList.contains('map-route-button') ? target : undefined;
+    const step = route?.dataset.routeStep ?? target?.dataset.mapStep;
+    for (const cell of cells) cell.toggleAttribute('data-highlight', cell.dataset.mapStep === step);
+    for (const node of nodes) {
+      const id = node.dataset.nodeId;
+      node.toggleAttribute('data-highlight', node === target || route?.dataset.source === id || route?.dataset.target === id);
+    }
+    preview.hidden = !route;
+    preview.replaceChildren();
+    if (route) preview.append(route.parentElement.querySelector('.map-path').content.cloneNode(true));
   }
 
   function deselect(restoreFocus) {
@@ -292,7 +179,8 @@ MAP_SCRIPT = r"""
     selection.replaceChildren();
     if (restoreFocus) previous.focus({preventScroll:true});
   }
-  function track(target, focusTarget = target) {
+
+  function track(target) {
     target.addEventListener('pointerenter', event => {
       if (event.pointerType === 'touch') return;
       hovered = target;
@@ -302,16 +190,17 @@ MAP_SCRIPT = r"""
       if (hovered === target) hovered = undefined;
       update();
     });
-    focusTarget.addEventListener('focusin', () => {
+    target.addEventListener('focusin', () => {
       focused = target;
       hovered = undefined;
       update();
     });
-    focusTarget.addEventListener('focusout', event => {
-      if (focused === target && !focusTarget.contains(event.relatedTarget)) focused = undefined;
+    target.addEventListener('focusout', event => {
+      if (focused === target && !target.contains(event.relatedTarget)) focused = undefined;
       update();
     });
   }
+
   for (const button of [...nodes, ...routes]) {
     track(button);
     button.addEventListener('click', event => {
@@ -334,20 +223,7 @@ MAP_SCRIPT = r"""
       update();
     });
   }
-  for (const card of cards) track(card);
-  for (const layer of layers) {
-    layer.parentElement.hidden = false;
-    const key = 'landingzones.map-layer.' + layer.dataset.mapLayer;
-    try {
-      const saved = sessionStorage.getItem(key);
-      if (saved !== null) layer.checked = saved === 'true';
-    } catch (error) { /* Map layers still work when browser storage is unavailable. */ }
-    layer.addEventListener('change', () => {
-      try { sessionStorage.setItem(key, String(layer.checked)); }
-      catch (error) { /* The current setting remains available until refresh. */ }
-      update();
-    });
-  }
+  for (const cell of cells) track(cell);
 
   search.hidden = false;
   search.addEventListener('input', () => {
@@ -376,8 +252,6 @@ MAP_SCRIPT = r"""
       update();
     }
   });
-  new ResizeObserver(draw).observe(graph);
-  update();
 })();
 </script>
 """

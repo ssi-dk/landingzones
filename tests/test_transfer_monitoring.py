@@ -1789,6 +1789,7 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
         replace(recovered_failure, event_id=str(uuid.uuid4())),
         event(push, completed_id, "completed-map-run", "completed", "cleanup", timedelta(hours=1), "resolved"),
         event(finish, completed_id, "completed-map-run", "completed", "cleanup", timedelta(minutes=30), "resolved"),
+        event(push, str(uuid.uuid4()), "completed-push", "completed", "cleanup", timedelta(minutes=28), "resolved"),
         event(pull, failed_id, "failed-map-run", "completed", "cleanup", timedelta(minutes=12), "resolved"),
         event(push, failed_id, "failed-map-run", "failed", "promotion", timedelta(minutes=10), "resolved"),
         event(push, str(uuid.uuid4()), "old-failure", "failed", "transfer", timedelta(hours=49), "archive"),
@@ -1822,17 +1823,26 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
     assert 'aria-description="Sequencers → Calc · Scanning"' in diagram
     assert 'data-control-scope="routes"' not in diagram
     assert 'panel-flight</a> <time' in diagram
-    assert 'class="map-edge-stack"' not in diagram
-    assert '<div class="map-sequencers"><button' in diagram
+    assert 'class="map-flow-grid map-flow-top"' in diagram
     assert '<summary>Sequencers <span>1</span></summary>' in diagram
     assert '<summary>KMA routes <span>1</span></summary>' in diagram
     assert '<span>Current attempts</span><strong>3</strong>' in diagram
     assert '<span>Failures · last 48 hours</span><strong>2</strong>' in diagram
     assert '<span>Active transfers</span><strong>3</strong>' in diagram
-    assert diagram.index('class="metrics"') < diagram.index('class="map-graph"')
-    assert active.count('class="transfer-card"') == 3
-    assert active.count('<details open>') == 3
-    assert 'data-map-layer="active" checked' in active
+    assert diagram.index('class="metrics"') < diagram.index('class="map-flow-grid map-flow-top"')
+    assert active.count('class="map-transfer active"') == 3
+    assert 'data-map-layer' not in active
+    forward_step = forward.split('data-route-step="', 1)[1].split('"', 1)[0]
+    reverse_step = returning.split('data-route-step="', 1)[1].split('"', 1)[0]
+    header = diagram.split(f'class="map-flow-step" data-map-step="{forward_step}">', 1)[1]
+    header = header.split('class="map-flow-step"', 1)[0]
+    assert 'map-flow-arrow active' in header and 'map-flow-arrow completed' in header
+    assert 'Calc → SSI Compute' in header and 'map-flow-arrow idle' in diagram
+    forward_runs = active.split(f'class="map-flow-runs" data-map-step="{forward_step}">', 1)[1].split('</ul>', 1)[0]
+    reverse_runs = active.split(f'class="map-flow-runs" data-map-step="{reverse_step}">', 1)[1].split('</ul>', 1)[0]
+    assert 'panel-flight' in forward_runs and 'panel &amp; parallel' in forward_runs
+    assert 'panel-return' in reverse_runs and 'panel-return' not in forward_runs
+    assert 'panel-stale' not in active
     assert 'aria-label="25.0% transferred"' in active
     journey = active.split('>panel-flight', 1)[1].split('<ol class="journey"', 1)[1].split("</ol>", 1)[0]
     assert journey.index('Sequencers → Calc') < journey.index('Calc → SSI Compute') < journey.index('finish · delivered')
@@ -1840,21 +1850,20 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
     assert '<li class="journey-stage active"><span class="stage-status">Transferring' in journey
     assert '<li class="journey-stage upcoming"><span class="stage-status">Awaiting observation' in journey
     assert 'remote' not in journey and 'disabled' not in journey
-    assert (forward.split('"', 1)[0] + ':active') in active
     recent = recent.split("</section>", 1)[0]
-    assert 'data-map-layer="completed" aria-label' in recent
     assert 'Last 24 hours' in recent and 'recent-panel' in recent
     assert 'yesterday-panel' not in recent and 'older-panel' not in recent
     assert f'href="/runs/{completed_id}">completed-map-run</a>' in recent
     assert '<small class="run-route-group">Sequencers · pull</small>' in recent
-    assert (forward.split('"', 1)[0] + ':completed') in recent
+    completed_forward = recent.split(f'class="map-flow-runs" data-map-step="{forward_step}">', 1)[1].split('</ul>', 1)[0]
+    assert 'completed-push' in completed_forward and 'completed-map-run' not in completed_forward
     assert 'failed-map-run' not in recent
-    assert "panel-flight" not in recent and "Completed at (UTC)" in recent
+    assert 'panel-flight' not in recent and 'title="Completed ' in recent and ' UTC"' in recent
     filtered = app.respond("/", "tag=archive")[2].split('<section id="recent">', 1)[0]
     assert 'value="archive" selected' in filtered and 'value="priority"' in filtered
     assert 'aria-description="Calc → SSI Compute · Transfer in progress"' in filtered
     assert "panel-flight" not in filtered
-    assert 'class="map-edge-stack"' not in filtered
+    assert 'map-flow-arrow active' not in filtered
     admin = app.respond("/admin", authorization=basic)[2]
     assert f'data-control-scope="requests" data-control-target="{"b" * 64}"' in admin
     assert 'data-control-scope="routes" data-control-target="push"' in admin
