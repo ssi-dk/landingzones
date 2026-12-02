@@ -1521,12 +1521,22 @@ def test_run_details_show_full_paths_for_each_observed_route(tmp_path):
     spool.write_text(EVENT_HEADER + '\n' + '\n'.join(map(event_to_tsv_row, events)) + '\n')
     ingest_event_spool(database, str(spool))
 
-    status, _, html = MonitoringApplication(database).respond(f'/runs/{run_id}')
+    hosts = [dict(label='Sequencer', kind='sequencer', aliases=['sequencer']),
+             dict(label='Calc', kind='server', aliases=['receiver']),
+             dict(label='uGerm', kind='server', aliases=['archive'])]
+    status, _, html = MonitoringApplication(database, map_hosts=hosts).respond(f'/runs/{run_id}')
     assert status == 200
+    journey = html.split('<div class="detail-journey">', 1)[1].split('</section>', 1)[0]
+    assert journey.index('<strong>Sequencer</strong>') < journey.index('<strong>Calc</strong>')
+    assert journey.index('<strong>Calc</strong>') < journey.index('<strong>uGerm</strong>')
+    assert journey.count('<li class="detail-node">') == 3
+    assert 'class="detail-hop completed" href="#transfer-hop-1"' in journey
+    assert 'class="detail-hop failed" href="#transfer-hop-2" aria-current="step"' in journey
     paths = html.split('<table class="transfer-paths">', 1)[1].split('</table>', 1)[0]
     assert '<th>From path</th><th>To path</th><th>Last status</th>' in paths
     received, published, end = paths.split('<tbody>', 1)[1].split('</tr>')
     assert end == '</tbody>'
+    assert 'id="transfer-hop-1"' in received and 'id="transfer-hop-2"' in published
     assert f'<code>sequencer:/runs &amp; checks/{run_name}</code>' in received
     assert f'<code>/incoming/{run_name}</code>' in received
     assert 'class="progress-complete">Completed</strong>' in received
@@ -1536,6 +1546,30 @@ def test_run_details_show_full_paths_for_each_observed_route(tmp_path):
     assert '<small>Permission denied &lt;archive&gt;</small>' in published
     assert 'sftp://' not in paths
     assert f'{run_name}/{run_name}' not in paths
+
+
+@pytest.mark.parametrize(('age', 'state', 'label'), [
+    (10, 'active', 'In progress'),
+    (600, 'stale', 'Stale observation'),
+])
+def test_run_journey_distinguishes_active_and_stale_hops(tmp_path, age, state, label):
+    database = f"sqlite:///{tmp_path / 'report.sqlite'}"
+    spool = tmp_path / 'events.tsv'
+    run_id = str(uuid.uuid4())
+    stamp = (datetime.now(timezone.utc) - timedelta(seconds=age)).isoformat().replace('+00:00', 'Z')
+    event = create_transfer_event(
+        'publish', 'receiver', 'runtime', 'operator', 'started', 'transfer', event_time_utc=stamp,
+        run_id=run_id, attempt_id=str(uuid.uuid4()), run_name='run_42',
+        source_path='/incoming', destination_path='ssh://operator@archive/projects',
+    )
+    spool.write_text(EVENT_HEADER + '\n' + event_to_tsv_row(event) + '\n')
+    ingest_event_spool(database, str(spool))
+
+    status, _, html = MonitoringApplication(database).respond(f'/runs/{run_id}')
+    assert status == 200
+    journey = html.split('<div class="detail-journey">', 1)[1].split('</section>', 1)[0]
+    assert f'class="detail-hop {state}" href="#transfer-hop-1" aria-current="step"' in journey
+    assert f'<strong>{label}</strong>' in journey
 
 
 def test_monitoring_does_not_borrow_measurements_from_prior_attempt_or_request(tmp_path):

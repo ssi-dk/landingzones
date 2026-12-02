@@ -43,6 +43,58 @@ def _endpoint(path, system, aliases):
     return identity[0] if identity else system, '', posixpath.normpath(path.removesuffix('/*'))
 
 
+def _host_aliases(hosts):
+    return {alias.casefold().rstrip('.'): (host['label'], host['kind'])
+            for host in hosts for alias in host['aliases']}
+
+
+def detail_journey(hops, hosts):
+    """Draw observed connections in order, keeping local hops inside their system node."""
+    aliases = _host_aliases(hosts)
+    kinds = {host['label']: host['kind'] for host in hosts}
+    chains = []
+    for hop in hops:
+        event, label = hop['event'], hop['label']
+        source = (_endpoint(event['source_path'], event['system'], aliases)[0]
+                  if event['source_path'] else 'Unknown source')
+        destination = (_endpoint(event['destination_path'], event['system'], aliases)
+                       if event['destination_path'] else ('Unknown destination', '', ''))
+        target = destination[0]
+        phase = {'promotion': 'Publication', 'cleanup': 'Source cleanup'}.get(
+            event['phase'], event['phase'].capitalize())
+        current = ' aria-current="step"' if hop['latest'] else ''
+        details = f'{source} → {target} · {event["transfer_identifier"]} · {label} · {phase}'
+        caption = posixpath.basename(destination[2]) if source == target else phase
+        link = (f'<a class="detail-hop {hop["state"]}" href="#{hop["row_id"]}"{current} '
+                f'aria-label="{escape(details)}" title="{escape(details)}">'
+                f'<strong>{escape(label)}</strong><small>{escape(caption or phase)}</small></a>')
+        if not chains or chains[-1][-1][0] != source:
+            chains.append([(source, [])])
+        chain = chains[-1]
+        if source == target:
+            chain[-1][1].append(link)
+        else:
+            chain.append((None, [link]))
+            chain.append((target, []))
+
+    if not chains:
+        return ''
+    diagrams = []
+    for chain in chains:
+        items = []
+        for system, links in chain:
+            if system is None:
+                items.append('<li class="detail-edge">' + links[0] + '</li>')
+                continue
+            items.append(
+                f'<li class="detail-node"><span class="detail-system">{_icon(kinds.get(system, "server"))}'
+                f'<strong>{escape(system)}</strong></span>' + ''.join(links) + '</li>'
+            )
+        diagrams.append('<ol class="detail-chain" aria-label="Observed transfer hops">' + ''.join(items) + '</ol>')
+    return ('<section aria-labelledby="run-journey-title"><h2 id="run-journey-title">Run journey</h2>'
+            '<div class="detail-journey">' + ''.join(diagrams) + '</div></section>')
+
+
 def _run_name(run):
     return run['run_name'] or run['directory'] or run['run_id']
 
@@ -269,8 +321,7 @@ def _arrow_labels(arrow_runs, nodes):
 
 def route_map(definitions, all_runs, visible_runs, scheduler, controls, local_runtime_ids, local_system, hosts,
               admin, activity_table):
-    aliases = {alias.casefold().rstrip('.'): (host['label'], host['kind'])
-               for host in hosts for alias in host['aliases']}
+    aliases = _host_aliases(hosts)
     configured = {host['label']: host['kind'] for host in hosts}
     routes = {_route_key(route): route for route in definitions if route['source_path'] and route['destination_path']}
     endpoints = {key: (_endpoint(route['source_path'], route['system'], aliases),

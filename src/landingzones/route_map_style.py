@@ -87,6 +87,38 @@ MAP_CSS = """
 .journey-stage.upcoming { border-style:dashed; }
 .stage-status { display:block; font-size:.73rem; font-weight:650; color:var(--sub); }
 .journey-stage.active .stage-status,.journey-stage.completed .stage-status { color:var(--teal); }
+.detail-journey { background:radial-gradient(circle,#d4e4dc 1px,transparent 1px) #f6f9f7;
+ background-size:16px 16px; border:1px solid var(--line); border-radius:10px; padding:1rem; }
+.detail-chain { list-style:none; display:flex; flex-wrap:wrap; align-items:start; gap:.45rem;
+ margin:0; padding:0; }
+.detail-chain+.detail-chain { margin-top:.75rem; padding-top:.75rem; border-top:1px solid var(--line); }
+.detail-node { min-width:min(8rem,100%); max-width:100%; display:grid; gap:.25rem; padding:.4rem;
+ border:1px solid #acbfb7; border-radius:8px; background:#fff; }
+.detail-system { display:flex; align-items:center; gap:.4rem; padding:.2rem .35rem; overflow-wrap:anywhere; }
+.detail-system .map-icon { color:var(--teal); }
+.detail-hop { display:block; min-width:0; padding:.18rem .35rem; border:1px solid transparent;
+ border-radius:5px; font-size:.8rem; color:var(--sub); text-decoration:none; overflow-wrap:anywhere; }
+.detail-hop small { font-size:.72rem; }
+.detail-hop.completed,.detail-hop.delivered { color:var(--teal); background:#edf7f0; }
+.detail-hop.failed,.detail-hop.cancelled { color:var(--red); background:#fff1ee; }
+.detail-hop.active,.detail-hop.stale,.detail-hop.waiting,.detail-hop.warning,.detail-hop.paused {
+ color:var(--amber); background:#fbf2df; }
+.detail-hop[aria-current] { border-color:currentColor; }
+.detail-hop:hover { text-decoration:underline; }
+.detail-edge { min-width:min(7rem,100%); max-width:100%; align-self:start; }
+.detail-edge .detail-hop { text-align:center; position:relative; padding-top:.65rem; }
+.detail-edge .detail-hop::before { content:""; position:absolute; inset:.32rem .62rem auto .5rem;
+ border-top:2px solid currentColor; }
+.detail-edge .detail-hop::after { content:""; position:absolute; width:.4rem; height:.4rem;
+ top:.17rem; right:.49rem; border:solid currentColor; border-width:2px 2px 0 0; transform:rotate(45deg); }
+@media(max-width:700px) {
+ .detail-chain { flex-direction:column; align-items:stretch; }
+ .detail-edge { align-self:stretch; }
+ .detail-edge .detail-hop { text-align:left; padding:.18rem .35rem .18rem 1.75rem; }
+ .detail-edge .detail-hop::before { position:absolute; inset:.25rem auto .3rem .85rem;
+  border-top:0; border-left:2px solid currentColor; margin:0; }
+ .detail-edge .detail-hop::after { inset:auto auto .3rem .65rem; transform:rotate(135deg); }
+}
 .transfer-card > .map-note { margin:0 .85rem .75rem; }
 #transfer-overview [hidden] { display:none; }
 #recent td:first-child { font-weight:650; }

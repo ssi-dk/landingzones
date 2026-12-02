@@ -20,7 +20,7 @@ from landingzones.monitoring import (
 from landingzones.admin_auth import ADMIN_CHALLENGE, auth_matches, read_credential
 from landingzones.operator_dashboard import NOTIFICATION_SCRIPT, admin_controls, apply_action, matching_notifications
 from landingzones.operator_state import OperatorState
-from landingzones.route_map import recent_completions, route_map
+from landingzones.route_map import detail_journey, recent_completions, route_map
 from landingzones.route_map_style import MAP_CSS
 from landingzones.transfer_definitions import normalize_tags
 
@@ -143,6 +143,7 @@ th { font-weight:650; background:#eef3f0; white-space:nowrap; } .nowrap { white-
 td { overflow-wrap:anywhere; } td progress { min-width:5rem; }
 .transfer-paths th:nth-child(2),.transfer-paths th:nth-child(3) { width:34%; }
 .transfer-paths code { overflow-wrap:anywhere; }
+.transfer-paths tr:target { background:#e9f4ed; }
 .progress-complete {color:var(--teal);} .progress-active {color:var(--amber);} .progress-failed {color:var(--red);}
 .trace { margin:.65rem 0; font-size:.84rem; } .alerts { padding:0; margin:0; list-style:none; }
 .alerts li { background:#fff; border-left:3px solid #b07938; border-bottom:1px solid var(--line); padding:.55rem .85rem; }
@@ -610,8 +611,9 @@ def _detail_event_diagnostic(event, fields):
     return diagnostic
 
 
-def _transfer_paths(timeline, resolved):
+def _observed_hops(timeline, attempts, resolved):
     paths = {}
+    latest = None
     for event in timeline:
         source, destination = event['source_path'], event['destination_path']
         if not (source or destination):
@@ -622,21 +624,40 @@ def _transfer_paths(timeline, resolved):
             source = source.rstrip('/') + folder if source else None
             destination = destination.rstrip('/') + folder if destination else None
         paths[(*_route_key(event), source, destination)] = event
-    heading = '<h2>Transfer paths</h2>'
-    if not paths:
-        return heading + '<p class="empty">No paths were recorded for this run.</p>'
-    rows = []
-    for (_, system, route, source, destination), event in paths.items():
+        latest = event
+    observations = {(*_route_key(item), item['attempt_id'], item['phase']): item['observation']
+                    for item in attempts if item['is_current']}
+    hops = []
+    for index, ((_, _, _, source, destination), event) in enumerate(paths.items(), 1):
         fields = _message_fields(event)
         status = _detail_event_status(event, fields, resolved)
+        observation = observations.get((*_route_key(event), event['attempt_id'], event['phase']))
+        state, label = status.split(' ', 1)[0], status.capitalize()
+        if status == 'started':
+            state, label = ('stale', 'Stale observation') if observation == 'stale' else ('active', 'In progress')
+            if observation not in ('stale', 'recent', 'last reported'):
+                state, label = 'observed', 'Last reported'
+        hops.append(dict(event=event, row_id=f'transfer-hop-{index}', source=source, destination=destination,
+                         status=status, state=state, label=label, latest=event is latest,
+                         diagnostic=_detail_event_diagnostic(event, fields)))
+    return hops
+
+
+def _transfer_paths(hops):
+    heading = '<h2>Transfer paths</h2>'
+    if not hops:
+        return heading + '<p class="empty">No paths were recorded for this run.</p>'
+    rows = []
+    for hop in hops:
+        event, status, diagnostic = hop['event'], hop['status'], hop['diagnostic']
         phase = 'publication' if event['phase'] == 'promotion' else event['phase']
-        diagnostic = _detail_event_diagnostic(event, fields)
         status_class = _progress_class('in progress' if status == 'started' else status)
         if status.startswith('warning'):
             status_class = 'progress-active'
         rows.append(
-            f'<tr><td>{escape(route)}<small>{escape(system)}</small></td>'
-            f'<td>{_transfer_path_cell(source)}</td><td>{_transfer_path_cell(destination)}</td>'
+            f'<tr id="{hop["row_id"]}"><td>{escape(event["transfer_identifier"])}'
+            f'<small>{escape(event["system"])}</small></td>'
+            f'<td>{_transfer_path_cell(hop["source"])}</td><td>{_transfer_path_cell(hop["destination"])}</td>'
             f'<td><strong class="{status_class}">{escape(status.capitalize())}</strong>'
             f'<small>{escape(phase.capitalize())}</small>'
             + (f'<small>{escape(diagnostic)}</small>' if diagnostic else '') + '</td></tr>'
@@ -646,9 +667,10 @@ def _transfer_paths(timeline, resolved):
             '<tbody>' + ''.join(rows) + '</tbody></table></div>')
 
 
-def _render_detail(detail, queried_at_utc=None):
+def _render_detail(detail, queried_at_utc=None, hosts=()):
     rows = []
     resolved = rescanned_attempts(detail['timeline'])
+    hops = _observed_hops(detail['timeline'], detail['attempts'], resolved)
     for event in detail["timeline"]:
         fields = _message_fields(event)
         if event["status"] == "started" and (fields.get("heartbeat") is True
@@ -672,7 +694,7 @@ def _render_detail(detail, queried_at_utc=None):
     ).format("".join(rows))
     return _page(
         "Transfer Run {0}".format(detail["run_id"]),
-        '<p><a href="/">All runs</a></p>' + _transfer_paths(detail['timeline'], resolved) +
+        '<p><a href="/">All runs</a></p>' + detail_journey(hops, hosts) + _transfer_paths(hops) +
         '<h2>Phase attempts</h2>' +
         _activity_table([(None, item) for item in reversed(detail["attempts"])], False) +
         '<h2>Lifecycle events</h2><div class="table-scroll">' + table + '</div>',
@@ -806,7 +828,7 @@ class MonitoringApplication:
             return (
                 200,
                 {"Content-Type": "text/html; charset=utf-8"},
-                _render_detail(detail, queried_at_utc=queried_at_utc),
+                _render_detail(detail, queried_at_utc=queried_at_utc, hosts=self.map_hosts),
             )
         if path == '/admin':
             denial = self._admin_denial(authorization, browser=True, local_transport=local_transport)
