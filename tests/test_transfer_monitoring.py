@@ -1492,6 +1492,41 @@ def test_monitoring_tracks_concurrent_attempts_heartbeats_and_history(tmp_path):
     assert "9999" not in app.respond("/runs/" + run)[2]
 
 
+def test_run_details_show_full_paths_for_each_observed_route(tmp_path):
+    database = f"sqlite:///{tmp_path / 'report.sqlite'}"
+    spool = tmp_path / 'events.tsv'
+    run_id = str(uuid.uuid4())
+    run_name = 'run_42'
+    events = [
+        create_transfer_event(
+            'receive', 'receiver', 'runtime', 'operator', 'completed', 'cleanup',
+            run_id=run_id, attempt_id=str(uuid.uuid4()), run_name=run_name, directory=run_name,
+            source_path=f'sequencer:/runs & checks/{run_name}', destination_path=f'/incoming/{run_name}',
+            event_time_utc='2026-01-05T12:00:00Z',
+        ),
+        *[
+            create_transfer_event(
+                'publish', 'receiver', 'runtime', 'operator', status, 'transfer',
+                run_id=run_id, attempt_id=str(uuid.uuid4()), run_name=run_name,
+                source_path='/incoming/', destination_path='ssh://operator@archive:2222/projects/',
+                event_time_utc=stamp,
+            )
+            for status, stamp in [('started', '2026-01-05T12:00:01Z'), ('completed', '2026-01-05T12:00:02Z')]
+        ],
+    ]
+    spool.write_text(EVENT_HEADER + '\n' + '\n'.join(map(event_to_tsv_row, events)) + '\n')
+    ingest_event_spool(database, str(spool))
+
+    status, _, html = MonitoringApplication(database).respond(f'/runs/{run_id}')
+    assert status == 200
+    paths = html.split('<table class="transfer-paths">', 1)[1].split('</table>', 1)[0]
+    assert '<th>From path</th><th>To path</th>' in paths
+    assert f'<code>sequencer:/runs &amp; checks/{run_name}</code>' in paths
+    assert paths.count(f'<code>/incoming/{run_name}</code>') == 2
+    assert paths.count(f'<code>ssh://operator@archive:2222/projects/{run_name}</code>') == 1
+    assert f'{run_name}/{run_name}' not in paths
+
+
 def test_monitoring_does_not_borrow_measurements_from_prior_attempt_or_request(tmp_path):
     database = "sqlite:///{}".format(tmp_path / "report.sqlite")
     run = str(uuid.uuid4())

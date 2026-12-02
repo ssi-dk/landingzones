@@ -141,6 +141,8 @@ progress { width:100%; height:.44rem; display:block; accent-color:var(--teal); m
 th,td { border-bottom:1px solid var(--line); padding:.55rem .65rem; vertical-align:top; text-align:left; }
 th { font-weight:650; background:#eef3f0; white-space:nowrap; } .nowrap { white-space:nowrap; font-variant-numeric:tabular-nums; }
 td { overflow-wrap:anywhere; } td progress { min-width:5rem; }
+.transfer-paths th:nth-child(n+2) { width:42%; }
+.transfer-paths code { overflow-wrap:anywhere; }
 .progress-complete {color:var(--teal);} .progress-active {color:var(--amber);} .progress-failed {color:var(--red);}
 .trace { margin:.65rem 0; font-size:.84rem; } .alerts { padding:0; margin:0; list-style:none; }
 .alerts li { background:#fff; border-left:3px solid #b07938; border-bottom:1px solid var(--line); padding:.55rem .85rem; }
@@ -576,6 +578,32 @@ def _render_runs(
 
 
 
+def _transfer_paths(timeline):
+    paths = {}
+    for event in timeline:
+        source, destination = event['source_path'], event['destination_path']
+        if not (source or destination):
+            continue
+        # Generated scripts record full paths. Native events record queue roots and a payload name.
+        if not event['directory'] and event['run_name']:
+            folder = '/' + event['run_name']
+            source = source.rstrip('/') + folder if source else None
+            destination = destination.rstrip('/') + folder if destination else None
+        paths[(*_route_key(event), source, destination)] = None
+    heading = '<h2>Transfer paths</h2>'
+    if not paths:
+        return heading + '<p class="empty">No paths were recorded for this run.</p>'
+    rows = ''.join(
+        f'<tr><td>{escape(route)}<small>{escape(system)}</small></td>'
+        f'<td><code>{escape(source or "—")}</code></td>'
+        f'<td><code>{escape(destination or "—")}</code></td></tr>'
+        for _, system, route, source, destination in paths
+    )
+    return (heading + '<div class="table-scroll"><table class="transfer-paths"><thead>'
+            '<tr><th>Route</th><th>From path</th><th>To path</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table></div>')
+
+
 def _render_detail(detail, queried_at_utc=None):
     rows = []
     resolved = rescanned_attempts(detail['timeline'])
@@ -613,7 +641,8 @@ def _render_detail(detail, queried_at_utc=None):
     ).format("".join(rows))
     return _page(
         "Transfer Run {0}".format(detail["run_id"]),
-        '<p><a href="/">All runs</a></p><h2>Phase attempts</h2>' +
+        '<p><a href="/">All runs</a></p>' + _transfer_paths(detail['timeline']) +
+        '<h2>Phase attempts</h2>' +
         _activity_table([(None, item) for item in reversed(detail["attempts"])], False) +
         '<h2>Lifecycle events</h2><div class="table-scroll">' + table + '</div>',
         queried_at_utc=queried_at_utc,
