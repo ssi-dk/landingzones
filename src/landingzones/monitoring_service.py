@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
 
 from landingzones.scheduler_status import read_scheduler_status
 from landingzones.monitoring import (
-    AWAITING_DOWNSTREAM, _is_source_rescan, _message_fields, _route_key, ingest_event_spool,
+    AWAITING_DOWNSTREAM, _is_source_rescan, _message_fields, _reported_status, _route_key, ingest_event_spool,
     query_route_definitions, query_route_heartbeats, query_run_detail, query_run_summaries, rescanned_attempts,
 )
 from landingzones.admin_auth import ADMIN_CHALLENGE, auth_matches, read_credential
@@ -188,6 +188,8 @@ def _progress_text(run):
         return "route complete · " + state
     if state in ("completed", "route completed"):
         return state
+    if state in ("paused", "cancelled"):
+        return state.capitalize()
     phase = (
         run["latest_failure_phase"]
         if "failed" in state
@@ -220,14 +222,19 @@ def _format_bytes(number):
         number /= 1000
 
 
-def _payload_cell(progress):
+def _payload_cell(progress, *, compact=False):
     if not progress:
-        return "No byte measurements"
+        return "" if compact else "No byte measurements"
     done, total = progress["bytes_done"], progress["bytes_total"]
     label = "{} / {}".format(_format_bytes(done), _format_bytes(total))
-    if progress["files_total"] is not None:
-        count = progress["files_total"]
-        label += '<small class="muted observation">{:,} file{}</small>'.format(count, "" if count == 1 else "s")
+    count = progress["files_total"]
+    files = f'{count:,} file{"" if count == 1 else "s"}' if count is not None else ""
+    if compact:
+        byte_label = label if done is not None or total is not None else ""
+        summary = " · ".join(filter(None, (byte_label, files)))
+        return f'<small>{summary}</small>' if summary else ""
+    if files:
+        label += f'<small class="muted observation">{files}</small>'
     if done is not None and total:
         label += '<progress aria-label="Payload bytes transferred" value="{}" max="{}"></progress>'.format(done, total)
     return label
@@ -417,8 +424,8 @@ def _render_runs(
     transfer_runs = [run for run in runs if show_without_directory or run['run_id']
                      or run['directory'] or run['run_name']]
     overview = route_map(definitions, all_runs, transfer_runs, scheduler, operator, local_runtime_ids,
-                         local_system, map_hosts, admin, lambda rows: _activity_table(rows, include_package=False), now,
-                         route_groups or {})
+                         local_system, map_hosts, admin, lambda rows: _activity_table(rows, include_package=False),
+                         _payload_cell, now, route_groups or {})
     hidden_errors = [run for run in hidden_runs if "failed" in run["state"]]
     current_by_run = [[item for item in run['activity']
                        if item['ended_at_utc'] is None and item['observation'] != 'stale'] for run in transfer_runs]
@@ -612,7 +619,7 @@ def _detail_event_status(event, fields, resolved):
         return 'warning'
     if event['status'] == 'failed' and (*_route_key(event), event['attempt_id']) in resolved:
         return 'warning (originally failed)'
-    return event['status']
+    return _reported_status(event, fields)
 
 
 def _detail_event_diagnostic(event, fields):

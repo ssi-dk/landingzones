@@ -7,7 +7,7 @@ Transfer runtimes emit immutable, schema-versioned Transfer Events to a local Ev
 - Runtime and portable histories use one fixed-width schema and preserve the same event identity for the same operational fact.
 - A completed event is emitted only after destination delivery and required source cleanup; cleanup recovery creates a new attempt for the same run without retransferring data.
 - Ingestion owns database credentials, complete-row checkpointing, and replay handling; the runtime owns only best-effort spool appends.
-- Transfer Definitions and Transfer Events remain separate so disabled or never-observed routes are visible without inventing operational history.
+- Transfer Definitions and Transfer Events remain separate. The live route map shows enabled definitions, including routes with no events. Transfer Events retain the history of previously enabled routes.
 - The live monitoring service queries the database for every request. The existing static report remains a legacy schema-0 surface.
 - Schema version 1 supports synchronous host-local SQLite only. Additional backends require an explicit adapter and integration coverage.
 

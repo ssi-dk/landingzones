@@ -30,16 +30,21 @@ def _endpoint(path, system, aliases):
     try:
         remote = urlsplit('ssh://' + legacy[1] + legacy[2] if legacy else path)
         host = remote.hostname
+        port = remote.port
     except ValueError:
         host = None
     if host:
         address = unquote(remote.path).removesuffix('/*')
-        identity = aliases.get(host.casefold().rstrip('.'))
+        host_alias = host.casefold().rstrip('.')
+        address_alias = f'[{host_alias}]' if ':' in host_alias else host_alias
+        endpoint_alias = f'{address_alias}:{port}'
+        matched_alias = endpoint_alias if port is not None and endpoint_alias in aliases else host_alias
+        identity = aliases.get(matched_alias)
         # Keep distinct remote accounts/ports separate unless the deployment names
         # the host explicitly. Always keep each configured path distinct.
         if identity is None:
             return host, remote.netloc, posixpath.normpath(address)
-        return identity[0], host if identity[1] == 'sequencer' else '', posixpath.normpath(address)
+        return identity[0], matched_alias if identity[1] == 'sequencer' else '', posixpath.normpath(address)
     identity = aliases.get(system.casefold().rstrip('.'))
     return identity[0] if identity else system, '', posixpath.normpath(path.removesuffix('/*'))
 
@@ -190,9 +195,8 @@ def _active(attempt):
 
 def _configured_successors(routes, endpoints):
     sources = defaultdict(list)
-    for key, route in routes.items():
-        if route['enabled']:
-            sources[key[0], endpoints[key][0]].append(key)
+    for key, pair in endpoints.items():
+        sources[key[0], pair[0]].append(key)
     return {
         key: [candidate for candidate in sources[key[0], pair[1]] if candidate != key]
         for key, pair in endpoints.items() if not routes[key]['is_end_point']
@@ -283,7 +287,8 @@ def _step(pair):
     return (pair[0][0], pair[1][0]) if pair else None
 
 
-def _active_transfers(runs, endpoints, successors, aliases, steps, routes, admin, editable, activity_table):
+def _active_transfers(runs, endpoints, successors, aliases, steps, routes, admin, editable,
+                      activity_table, payload_cell):
     columns = defaultdict(list)
     for run in runs:
         current = defaultdict(list)
@@ -304,6 +309,10 @@ def _active_transfers(runs, endpoints, successors, aliases, steps, routes, admin
         for key, live in current.items():
             step = _step(observed.get(key, endpoints.get(key)))
             name = _run_name(run) or live[0]['request_id'] or key[2]
+            latest_first = sorted(live, key=lambda attempt: attempt['last_event_time_utc'], reverse=True)
+            payload = next((sample for attempt in latest_first if (
+                sample := attempt.get('progress') or attempt.get('previous_payload', {}).get('progress')
+            )), None)
             actions = _run_link(run, 'Open run timeline') if run['run_id'] else ''
             if admin and run['run_id']:
                 actions += _action('watches', 'run:' + run['run_id'], 'Watch run')
@@ -313,7 +322,7 @@ def _active_transfers(runs, endpoints, successors, aliases, steps, routes, admin
                                        f'Manage {escape(key[2])} request')
             columns[step if step in steps else None].append(
                 f'<li class="map-transfer active"><details><summary><strong>{escape(name)}</strong>'
-                f'<small>{escape(key[2])}</small></summary>'
+                f'<small>{escape(key[2])}</small>{payload_cell(payload, compact=True)}</summary>'
                 f'<div class="map-transfer-details"><ol class="journey" aria-label="Transfer stages">{stages}</ol>'
                 f'{next_routes}{activity_table([(name, attempt) for attempt in live])}'
                 f'<div class="map-actions">{actions}</div></div></details></li>'
@@ -352,7 +361,7 @@ def _flow_columns(nodes, steps):
     return columns
 
 
-def _flow_header(columns, nodes, node_html, steps, active, completed):
+def _flow_header(columns, nodes, node_html, steps, scanning_steps, active, completed):
     cells = []
     for index, (system, step) in enumerate(columns):
         head = node_html.get(system, '')
@@ -371,7 +380,7 @@ def _flow_header(columns, nodes, node_html, steps, active, completed):
             if completed.get(step):
                 states.append(('completed', 'Completed'))
             if not states:
-                states.append(('idle', 'No activity'))
+                states.append(('scanning', 'Scanning') if step in scanning_steps else ('idle', 'No activity'))
             head += ''.join(f'<div class="map-flow-arrow {state}" data-direction="{direction}">'
                             f'<strong>{label}</strong><small>{escape(title)}</small></div>'
                             for state, label in states)
@@ -405,10 +414,11 @@ def _configured_route_list(entries, groups):
 
 
 def route_map(definitions, all_runs, visible_runs, scheduler, controls, local_runtime_ids, local_system, hosts,
-              admin, activity_table, now, groups):
+              admin, activity_table, payload_cell, now, groups):
     aliases = _host_aliases(hosts)
     configured = {host['label']: host['kind'] for host in hosts}
-    routes = {_route_key(route): route for route in definitions if route['source_path'] and route['destination_path']}
+    routes = {_route_key(route): route for route in definitions
+              if route['enabled'] and route['source_path'] and route['destination_path']}
     endpoints = {key: (_endpoint(route['source_path'], route['system'], aliases),
                        _endpoint(route['destination_path'], route['system'], aliases))
                  for key, route in routes.items()}
@@ -446,47 +456,52 @@ def route_map(definitions, all_runs, visible_runs, scheduler, controls, local_ru
 
     editable = set()
     entries = []
+    scans = defaultdict(list)
+    scanning_steps = set()
     for route_id, (key, route) in enumerate(routes.items()):
         runtime, system, identifier = key
         local = runtime in local_runtime_ids and (local_system is None or system == local_system)
-        if admin and local and route['enabled']:
+        if admin and local:
             editable.add(key)
         report = reports.get(identifier, {}) if local and scheduler and scheduler.get('runtime_id') == runtime else {}
         fresh = report and scheduler['observation'] == 'recent'
         override = controls['routes'].get(route['flow_group'] or identifier) if local else None
-        scan = ''
-        if route['enabled'] and fresh and not override:
-            if report['state'] == 'running' and key not in active:
-                scan = 'scanning'
-            elif report['state'] in ('scheduled', 'due', 'deferred'):
-                scan = 'upcoming'
+        scanning = fresh and not override and report['state'] == 'running' and key not in active
         state = 'Transfer in progress' if key in active else override.title() if override else (
-            'Disabled' if not route['enabled'] else report['state_label'] if fresh else 'Configured')
+            report['state_label'] if fresh else 'Configured')
         if report and not fresh:
             report = dict(report, state_label='Last observation · ' + report['state_label'])
         pair = endpoints[key]
-        entry = _route_entry(route, route_id, pair, nodes, step_indices[_step(pair)], state, report,
+        step = _step(pair)
+        if scanning:
+            scanning_steps.add(step)
+            scans[step].append(f'<li class="map-transfer scanning"><strong>{escape(identifier)}</strong></li>')
+        elif fresh and report['state'] == 'failed':
+            scans[step].append(f'<li class="map-transfer scan-failed"><strong>{escape(identifier)}</strong>'
+                               '<small>Last scan failed</small></li>')
+        entry = _route_entry(route, route_id, pair, nodes, step_indices[step], state, report,
                              latest(arrivals[pair[1]]), key in editable)
-        entries.append((key not in active, scan != 'scanning', not route['enabled'], identifier, entry))
+        entries.append((key not in active, not scanning, identifier, entry))
 
     active_runs = _active_transfers(visible_runs, endpoints, successors, aliases, steps, routes,
-                                    admin, editable, activity_table)
+                                    admin, editable, activity_table, payload_cell)
     completed_runs = _recent_completions(visible_runs, now, endpoints, aliases, steps, groups)
     if None in active_runs or None in completed_runs:
         columns.append((None, None))
+    scanning_row = _flow_band('scanning', 'Scanning', columns, scans, 'No current scans or scan failures reported.')
     current = _flow_band('current', 'Active transfers', columns, active_runs, 'No current attempts reported.')
     recent = _flow_band('recent', 'Recently completed', columns, completed_runs,
                         'No completed runs in this view in the last 24 hours.', '<span>Last 24 hours</span>')
     if not columns:
         return ('<section id="routes"><h2>Route map</h2>'
-                '<p class="empty">No configured routes in this view.</p></section>' + current + recent)
+                '<p class="empty">No configured routes in this view.</p></section>' + scanning_row + current + recent)
 
     node_html = {label: _node(label, configured.get(label, 'server'), index, latest(host_arrivals[label]))
                  for label, index in nodes.items()}
     tracks = ' '.join('minmax(8.875rem,1.3fr)' if step in steps or step is None else 'minmax(8rem,1fr)'
                       for _, step in columns)
     minimum_width = sum(8.875 if step in steps or step is None else 8 for _, step in columns) + .45 * (len(columns) - 1) + 2
-    top = _flow_header(columns, nodes, node_html, steps, active_runs, completed_runs)
+    top = _flow_header(columns, nodes, node_html, steps, scanning_steps, active_runs, completed_runs)
     return (
         '<div id="transfer-overview"><section id="routes"><div class="map-heading"><h2>Route map</h2>'
         '<details class="map-route-picker"><summary>Configured routes</summary>'
@@ -501,6 +516,6 @@ def route_map(definitions, all_runs, visible_runs, scheduler, controls, local_ru
         '<div class="map-preview" hidden></div>'
         '<div class="map-flow-scroll" role="region" aria-label="Route steps and transfers" tabindex="0">'
         f'<div class="map-flow" style="--map-tracks:{tracks};--map-width:{minimum_width:g}rem">'
-        f'{top}{current}{recent}</div></div>'
+        f'{top}{scanning_row}{current}{recent}</div></div>'
         '</div></section></div>' + MAP_SCRIPT
     )

@@ -397,6 +397,17 @@ def _message_fields(event):
     return fields if isinstance(fields, dict) else {}
 
 
+def _reported_status(event, fields):
+    status = event['status']
+    if status == 'waiting' and event['phase'] == 'transfer':
+        detail = fields.get('detail')
+        if detail == 'Operator paused':
+            return 'paused'
+        if detail == 'Operator cancelled':
+            return 'cancelled'
+    return status
+
+
 def _is_source_rescan(event, fields):
     return (event['status'] == 'waiting' and event['phase'] == 'transfer'
             and isinstance(fields.get('source_rescan'), dict))
@@ -468,7 +479,8 @@ def _attempt_activity(events, now):
                 sampled_at_utc=None, progress=None,
             )
         item = attempts[key]
-        item.update(is_current=True, status='warning' if rescanned else event['status'], last_event_time_utc=stamp,
+        item.update(is_current=True, status='warning' if rescanned else _reported_status(event, fields),
+                    last_event_time_utc=stamp,
                     source_changed=event['status'] == 'failed' and event['phase'] == 'transfer'
                     and fields.get('detail', event['message']) in SOURCE_CHANGED)
         if event["status"] != "started":
@@ -685,9 +697,9 @@ def _downstream_routes(definition, definitions, native_runtime_ids):
     }
 
 
-def _run_state(events, definition, definitions, activity, native_runtime_ids):
+def _run_state(events, status, definition, definitions, activity, native_runtime_ids):
     latest = events[-1]
-    if latest["status"] == "completed":
+    if status == "completed":
         downstream = _downstream_routes(definition, definitions, native_runtime_ids)
         if not downstream:
             return "completed"
@@ -704,21 +716,19 @@ def _run_state(events, definition, definitions, activity, native_runtime_ids):
         and event["status"] in ("delivered", "completed")
         for event in events
     )
-    if latest["status"] == "failed":
+    if status == "failed":
         if latest["phase"] == "cleanup" and route_delivered:
             return "delivered with cleanup failed"
         if latest["phase"] == "submission" and route_delivered:
             return "delivered with submission failed"
         return "failed before delivery"
-    if latest["status"] == "delivered":
+    if status == "delivered":
         return "delivered with cleanup pending"
-    if latest["status"] == "started":
+    if status == "started":
         if latest["phase"] == "submission" and route_delivered:
             return "delivered with submission pending"
         return "in progress"
-    if latest["status"] == "waiting":
-        return "waiting"
-    return latest["status"]
+    return status
 
 
 def _event_summary(events, definitions_by_key, definitions, now, native_runtime_ids, include_journey,
@@ -727,8 +737,9 @@ def _event_summary(events, definitions_by_key, definitions, now, native_runtime_
     definition = definitions_by_key.get(
         _route_key(latest)
     )
+    status = _reported_status(latest, _message_fields(latest))
     activity = [row for row in _attempt_activity(events, now) if row["is_current"]]
-    state = _run_state(events, definition, definitions, activity, native_runtime_ids)
+    state = _run_state(events, status, definition, definitions, activity, native_runtime_ids)
     resolved = rescanned_attempts(events)
     latest_failure = next(
         (event for event in reversed(events) if event['status'] == 'failed'
@@ -773,8 +784,10 @@ def _event_summary(events, definitions_by_key, definitions, now, native_runtime_
         "execution_user": latest["execution_user"],
         "transfer_identifier": latest["transfer_identifier"],
         "directory": latest["directory"],
-        "current_status": latest["status"],
-        "current_phase": None if state in (AWAITING_DOWNSTREAM, "route completed") else latest["phase"],
+        "current_status": status,
+        "current_phase": (
+            None if state in (AWAITING_DOWNSTREAM, "route completed", "paused", "cancelled") else latest["phase"]
+        ),
         "last_event_phase": events[-1]["phase"],
         "enabled": definition["enabled"] if definition is not None else None,
         "flow_group": latest["flow_group"],
@@ -816,12 +829,13 @@ def _event_summary(events, definitions_by_key, definitions, now, native_runtime_
     )):
         stages = {}
         for event in events:
-            stages[_route_key(event)] = {
+            stage = {
                 field: event[field] for field in (
-                    "runtime_id", "system", "transfer_identifier", "source_path",
-                    "destination_path", "status",
+                    "runtime_id", "system", "transfer_identifier", "source_path", "destination_path",
                 )
             }
+            stage['status'] = _reported_status(event, _message_fields(event))
+            stages[_route_key(event)] = stage
         summary["observed_stages"] = list(stages.values())
     return summary
 

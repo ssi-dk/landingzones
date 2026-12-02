@@ -22,6 +22,7 @@ MAP_CSS = """
 .map-flow-arrow { position:relative; border:1px solid #d5dad8; border-radius:6px; background:#f0f2f1;
  color:#5c6965; text-align:center; font-size:.78rem; padding:.63rem .32rem .25rem; overflow-wrap:anywhere; }
 .map-flow-arrow small { font-size:.68rem; }
+.map-flow-arrow.scanning { background:#e9f1fb; color:#254e7a; border-color:#9bb8d7; }
 .map-flow-arrow.active { background:#fff3d4; color:#825917; border-color:#d6b96b; }
 .map-flow-arrow.completed { background:#e6f4ea; color:#09634e; border-color:#a3c8b3; }
 .map-flow-arrow[data-direction="local"] { padding:.24rem .32rem; }
@@ -37,6 +38,9 @@ MAP_CSS = """
 .map-flow-runs { display:grid; align-content:start; gap:.3rem; min-width:0; list-style:none; margin:0; padding:0; }
 .map-transfer { min-width:0; border:1px solid #dce5e0; border-left:3px solid #9abb9f;
  border-radius:6px; padding:.32rem .45rem; background:var(--panel); font-size:.78rem; overflow-wrap:anywhere; }
+.map-transfer.scanning { border-left-color:#7199c5; }
+.map-transfer.scan-failed { border-color:#e1b5ad; border-left-color:var(--red); background:#fff1ee; }
+.map-transfer.scan-failed strong,.map-transfer.scan-failed small { color:var(--red); }
 .map-transfer.active { border-left-color:#d6b96b; padding:0; }
 .map-transfer a { font-weight:650; }
 .map-transfer small { font-size:.7rem; }

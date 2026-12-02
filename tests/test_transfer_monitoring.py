@@ -1574,6 +1574,51 @@ def test_run_journey_distinguishes_active_and_stale_hops(tmp_path, age, state, l
     assert f'<strong>{label}</strong>' in journey
 
 
+@pytest.mark.parametrize('outcome', ['paused', 'cancelled'])
+def test_report_shows_acknowledged_operator_stop(tmp_path, outcome):
+    database = f"sqlite:///{tmp_path / 'report.sqlite'}"
+    spool = tmp_path / 'events.tsv'
+    run_id, attempt_id = (str(uuid.uuid4()) for _ in range(2))
+    base = datetime.now(timezone.utc) - timedelta(seconds=10)
+
+    def event(offset, status, detail='', *, attempt=attempt_id):
+        stamp = (base + timedelta(seconds=offset)).isoformat().replace('+00:00', 'Z')
+        return create_transfer_event(
+            'copy', 'sender', 'runtime', 'operator', status, 'transfer',
+            event_time_utc=stamp,
+            run_id=run_id, attempt_id=attempt, run_name='example_run',
+            source_path='/outgoing', destination_path='ssh://operator@receiver/incoming',
+            message=json.dumps({'request_id': 'example-request', 'detail': detail}),
+        )
+
+    events = [event(0, 'started'), event(2, 'waiting', f'Operator {outcome}')]
+    spool.write_text(EVENT_HEADER + '\n' + '\n'.join(map(event_to_tsv_row, events)) + '\n')
+    ingest_event_spool(database, str(spool))
+
+    app = MonitoringApplication(database)
+    summary, = query_run_summaries(database)
+    assert summary['state'] == summary['current_status'] == outcome
+    assert summary['current_phase'] is None and summary['last_event_phase'] == 'transfer'
+    activity, = summary['activity']
+    assert activity['status'] == outcome and activity['observation'] == 'ended'
+    assert activity['elapsed_seconds'] == 2
+    _, _, overview = app.respond('/')
+    assert '<span>Active transfers</span><strong>0</strong>' in overview
+    assert f'>{outcome.capitalize()}</strong>' in overview
+    _, _, detail = app.respond(f'/runs/{run_id}')
+    assert f'class="detail-hop {outcome}"' in detail
+    assert f'>{outcome.capitalize()}</strong><small>Transfer</small>' in detail
+
+    if outcome == 'paused':
+        with spool.open('a') as handle:
+            handle.write(event_to_tsv_row(event(4, 'started', attempt=str(uuid.uuid4()))) + '\n')
+        ingest_event_spool(database, str(spool))
+        summary, = query_run_summaries(database)
+        assert summary['state'] == 'in progress' and summary['current_phase'] == 'transfer'
+        history = query_run_detail(database, run_id)['attempts']
+        assert [attempt['status'] for attempt in history] == ['paused', 'started']
+
+
 def test_monitoring_does_not_borrow_measurements_from_prior_attempt_or_request(tmp_path):
     database = "sqlite:///{}".format(tmp_path / "report.sqlite")
     run = str(uuid.uuid4())
@@ -1739,31 +1784,33 @@ def test_completed_handoff_stays_out_of_active_attempts_until_downstream_observe
 def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_path):
     url = f"sqlite:///{tmp_path / 'map.sqlite'}"
     pull = TransferDefinition(identifier="pull", system="controller", runtime_id="prod", user="operator",
-                              source="sftp://instrument@instrument.example/ready", destination="/handoff")
+                              source="sftp://instrument@127.0.0.1:22240/ready", destination="/handoff")
     push = replace(pull, identifier="push", source="/handoff",
-                   destination="sftp://operator@recipient.example/outgoing")
+                   destination="sftp://operator@127.0.0.1:22247/outgoing")
     finish = replace(pull, identifier="finish", system="compute", source="/outgoing", destination="/delivered",
                      is_end_point=True)
-    inbound = replace(push, identifier="return", source="sftp://operator@recipient.example/incoming",
+    inbound = replace(push, identifier="return", source="sftp://operator@127.0.0.1:22247/incoming",
                       destination="/returned")
     parallel = replace(push, identifier="parallel", source="/parallel")
     remote = replace(pull, identifier="remote", system="analysis", source="/outgoing", destination="/archive")
-    disabled = replace(finish, identifier="disabled", enabled=False)
+    disabled = replace(finish, identifier="disabled", enabled=False,
+                       destination="sftp://operator@retired.example/archive")
     sync_transfer_definitions(url, [pull, push, inbound, parallel, remote, finish, disabled])
     token = tmp_path / "token"
     token.write_text("a" * 32)
     token.chmod(0o600)
     basic = 'Basic ' + b64encode(b'admin:' + b'a' * 32).decode()
     app = MonitoringApplication(url, tmp_path, ("prod",), token, "controller", map_hosts=[
-        dict(label="Sequencers", kind="sequencer", aliases=["instrument.example"]),
+        dict(label="Sequencers", kind="sequencer", aliases=["127.0.0.1:22240"]),
         dict(label="Calc", kind="server", aliases=["controller"]),
         dict(label="uGerm", kind="server", aliases=["analysis"]),
-        dict(label="SSI Compute", kind="server", aliases=["recipient.example", "compute"]),
+        dict(label="SSI Compute", kind="server", aliases=["127.0.0.1:22247", "compute"]),
     ], route_groups={'Sequencers': ['pull'], 'KMA routes': ['return']})
     current = datetime.now(timezone.utc).replace(microsecond=0)
     flight_id = str(uuid.uuid4())
     completed_id = str(uuid.uuid4())
     failed_id = str(uuid.uuid4())
+    retired_id = str(uuid.uuid4())
 
     def event(route, run_id, name, status, phase, age, tag, extra=None):
         return create_transfer_event(
@@ -1779,10 +1826,12 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
     records = [
         event(pull, flight_id, "panel-flight", "completed", "promotion", timedelta(minutes=2), "priority"),
         event(push, flight_id, "panel-flight", "started", "transfer", timedelta(seconds=6), "priority", {
-            "request_id": "b" * 64, "progress": {"bytes_done": 25, "bytes_total": 100},
+            "request_id": "b" * 64, "progress": {"bytes_done": 25, "bytes_total": 100, "files_total": 1234},
         }),
         event(parallel, str(uuid.uuid4()), "panel & parallel", "started", "cleanup", timedelta(seconds=5), "priority"),
-        event(inbound, str(uuid.uuid4()), "panel-return", "started", "transfer", timedelta(seconds=4), "return"),
+        event(inbound, str(uuid.uuid4()), "panel-return", "started", "transfer", timedelta(seconds=4), "return", {
+            "progress": {"files_total": 0},
+        }),
         event(inbound, str(uuid.uuid4()), "panel-stale", "started", "transfer", timedelta(minutes=3), "priority"),
         event(pull, completed_id, "completed-map-run", "completed", "cleanup", timedelta(hours=2), "resolved"),
         recovered_failure,
@@ -1796,24 +1845,34 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
         event(finish, str(uuid.uuid4()), "recent-panel", "completed", "cleanup", timedelta(hours=23), "archive"),
         event(finish, str(uuid.uuid4()), "yesterday-panel", "completed", "cleanup", timedelta(hours=25), "archive"),
         event(finish, str(uuid.uuid4()), "older-panel", "completed", "cleanup", timedelta(hours=49), "archive"),
+        event(disabled, retired_id, "retired-panel", "completed", "cleanup", timedelta(hours=49), "archive"),
     ]
     spool = tmp_path / "map-events.tsv"
     spool.write_text(EVENT_HEADER + "\n" + "\n".join(map(event_to_tsv_row, records)) + "\n")
     ingest_event_spool(url, spool)
     scheduler = tmp_path / "scheduler"
     scheduler.mkdir()
+    snapshot = scheduler / "status.json"
     stamp = current.isoformat().replace("+00:00", "Z")
-    (scheduler / "status.json").write_text(json.dumps(dict(
+    report = dict(
         schema_version=1, runtime_id="prod", observed_at_utc=stamp, enabled=True, dispatcher_pid=7,
         max_concurrent_transfers=2, discovery_interval_seconds=120, routes=[
-            dict(transfer_identifier="pull", state="running", last_scanned_at_utc=None,
-                 next_due_at_utc=stamp, started_at_utc=stamp, worker_pid=8),
+            dict(transfer_identifier=name, state=state, last_scanned_at_utc=None, next_due_at_utc=stamp,
+                 started_at_utc=stamp if pid else None, worker_pid=pid)
+            for name, state, pid in [("pull", "running", 8), ("push", "running", 9),
+                                     ("parallel", "failed", None), ("return", "due", None),
+                                     ("disabled", "failed", None)]
         ],
-    )))
+    )
+    snapshot.write_text(json.dumps(report))
     page = app.respond("/")[2]
     before_recent, recent = page.split('<section id="recent">', 1)
-    diagram, active = before_recent.split('<section id="current">', 1)
+    before_active, active = before_recent.split('<section id="current">', 1)
+    diagram, scans = before_active.split('<section id="scanning">', 1)
     assert diagram.count('class="map-select map-node"') == 4
+    assert 'aria-label="disabled"' not in diagram and 'retired.example' not in diagram
+    assert 'aria-live="polite">6 routes</span>' in diagram
+    assert 'retired.example' in app.respond(f'/runs/{retired_id}')[2]
     for index, label in enumerate(("Sequencers", "Calc", "uGerm", "SSI Compute")):
         assert f'aria-label="{label}" data-node-id="{index}"' in diagram
     forward = diagram.split('aria-label="push" data-route-id="', 1)[1].split('>', 1)[0]
@@ -1830,10 +1889,18 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
     assert '<span>Failures · last 48 hours</span><strong>2</strong>' in diagram
     assert '<span>Active transfers</span><strong>3</strong>' in diagram
     assert diagram.index('class="metrics"') < diagram.index('class="map-flow-grid map-flow-top"')
+    pull_step = diagram.split('aria-label="pull" data-route-id="', 1)[1].split('data-route-step="', 1)[1].split('"', 1)[0]
+    scan_cell = scans.split(f'class="map-flow-runs" data-map-step="{pull_step}">', 1)[1].split('</ul>', 1)[0]
+    assert '<h2>Scanning</h2>' in scans and '<strong>pull</strong>' in scan_cell
+    assert scans.count('class="map-transfer scanning"') == 1
+    assert '<strong>Scanning</strong><small>Sequencers → Calc</small>' in diagram
     assert active.count('class="map-transfer active"') == 3
     assert 'data-map-layer' not in active
     forward_step = forward.split('data-route-step="', 1)[1].split('"', 1)[0]
     reverse_step = returning.split('data-route-step="', 1)[1].split('"', 1)[0]
+    failed_scan_cell = scans.split(f'class="map-flow-runs" data-map-step="{forward_step}">', 1)[1].split('</ul>', 1)[0]
+    assert '<li class="map-transfer scan-failed"><strong>parallel</strong><small>Last scan failed</small>' in failed_scan_cell
+    assert scans.count('class="map-transfer scan-failed"') == 1
     header = diagram.split(f'class="map-flow-step" data-map-step="{forward_step}">', 1)[1]
     header = header.split('class="map-flow-step"', 1)[0]
     assert 'map-flow-arrow active' in header and 'map-flow-arrow completed' in header
@@ -1843,6 +1910,12 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
     assert 'panel-flight' in forward_runs and 'panel &amp; parallel' in forward_runs
     assert 'panel-return' in reverse_runs and 'panel-return' not in forward_runs
     assert 'panel-stale' not in active
+    measured = forward_runs.split('<strong>panel-flight</strong>', 1)[1].split('</summary>', 1)[0]
+    assert '<small>25 B / 100 B · 1,234 files</small>' in measured
+    unmeasured = forward_runs.split('<strong>panel &amp; parallel</strong>', 1)[1].split('</summary>', 1)[0]
+    assert unmeasured == '<small>parallel</small>'
+    files_only = reverse_runs.split('<strong>panel-return</strong>', 1)[1].split('</summary>', 1)[0]
+    assert files_only == '<small>return</small><small>0 files</small>'
     assert 'aria-label="25.0% transferred"' in active
     journey = active.split('>panel-flight', 1)[1].split('<ol class="journey"', 1)[1].split("</ol>", 1)[0]
     assert journey.index('Sequencers → Calc') < journey.index('Calc → SSI Compute') < journey.index('finish · delivered')
@@ -1868,3 +1941,8 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
     assert f'data-control-scope="requests" data-control-target="{"b" * 64}"' in admin
     assert 'data-control-scope="routes" data-control-target="push"' in admin
     assert 'data-control-scope="routes" data-control-target="remote"' not in admin
+
+    report['observed_at_utc'] = (current - timedelta(minutes=5)).isoformat()
+    snapshot.write_text(json.dumps(report))
+    stale_scans = app.respond('/')[2].split('<section id="scanning">', 1)[1].split('</section>', 1)[0]
+    assert 'No current scans or scan failures reported.' in stale_scans
