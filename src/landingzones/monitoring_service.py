@@ -20,7 +20,7 @@ from landingzones.monitoring import (
 from landingzones.admin_auth import ADMIN_CHALLENGE, auth_matches, read_credential
 from landingzones.operator_dashboard import NOTIFICATION_SCRIPT, admin_controls, apply_action, matching_notifications
 from landingzones.operator_state import OperatorState
-from landingzones.route_map import detail_journey, recent_completions, route_map
+from landingzones.route_map import detail_journey, route_map
 from landingzones.route_map_style import MAP_CSS
 from landingzones.transfer_definitions import normalize_tags
 
@@ -119,8 +119,9 @@ h1,h2,h3,p { margin:0; } h1 { font-size:clamp(1.7rem,3vw,2.65rem); letter-spacin
 h2 { font-size:1.3rem; letter-spacing:-.025em; margin:1.65rem 0 .7rem; } h3 { font-size:1rem; overflow-wrap:anywhere; }
 .stamp,.observation,.muted,small { color:var(--sub); } .stamp { font-size:.8rem; text-align:right; }
 .observation,small { display:block; font-size:.8rem; }
-.metrics { display:grid; grid-template-columns:repeat(3,1fr); border:1px solid var(--line); border-radius:9px; background:var(--panel); }
-.metric { padding:.9rem 1.3rem; } .metric+.metric { border-left:1px solid var(--line); }
+.metrics { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:1px; border:1px solid var(--line);
+ border-radius:9px; overflow:hidden; background:var(--line); margin:1rem 0; }
+.metric { padding:.75rem 1.1rem; background:var(--panel); }
 .metric span,.eyelabel { color:var(--sub); font-size:.78rem; font-weight:600; }
 .metric strong { font-variant-numeric:tabular-nums; display:block; font-size:1.7rem; letter-spacing:-.04em; }
 .toolbar { display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; margin:1rem 0; }
@@ -149,7 +150,8 @@ td { overflow-wrap:anywhere; } td progress { min-width:5rem; }
 .alerts li { background:#fff; border-left:3px solid #b07938; border-bottom:1px solid var(--line); padding:.55rem .85rem; }
 @media(max-width:900px) { .run {grid-template-columns:2fr 1.6fr 1fr;} .run .timing,.run .seen {align-self:start;} }
 @media(max-width:600px) { .run {grid-template-columns:1fr 1fr;gap:.65rem;} .run .identity {grid-column:1/-1;}
- .metric {padding:.65rem;} .metric strong {font-size:1.25rem;} .page-heading {align-items:start;flex-direction:column;} .stamp{text-align:left;}
+ .metrics {grid-template-columns:repeat(2,minmax(0,1fr));} .metric {padding:.65rem;}
+ .metric strong {font-size:1.25rem;} .page-heading {align-items:start;flex-direction:column;} .stamp{text-align:left;}
  .topbar {align-items:start; padding-block:.55rem;} .brand {white-space:nowrap;}
  .topbar nav {gap:.25rem .55rem;} .topbar nav a {font-size:.75rem;} }
 """
@@ -159,7 +161,8 @@ def _page(title, content, queried_at_utc=None, discovery=False, admin=False, adm
     stamp = escape(queried_at_utc or _queried_at_utc())
     overview = title == "Landing Zones Transfer Runs"
     nav = ('<nav aria-label="Run views"><a href="#routes">Map</a><a href="#current">Active transfers</a>'
-           '<a href="#attention">Needs attention</a><a href="#history">History</a></nav>'
+           '<a href="#recent">Recently completed</a><a href="#attention">Needs attention</a>'
+           '<a href="#history">History</a></nav>'
            if overview else '<nav><a href="/">All runs</a></nav>')
     if overview and discovery:
         nav = nav.replace('<a href="#history">', '<a href="#discovery">Route discovery</a><a href="#history">')
@@ -391,9 +394,11 @@ def _render_runs(
     local_system=None,
     map_hosts=(),
     heartbeats=(),
+    now=None,
+    route_groups=None,
 ):
     operator = operator or {'runtime': '', 'routes': {}, 'requests': {}, 'acknowledged': {}, 'watches': {}}
-    now = datetime.fromisoformat((queried_at_utc or _queried_at_utc()).replace("Z", "+00:00"))
+    now = now or datetime.fromisoformat((queried_at_utc or _queried_at_utc()).replace("Z", "+00:00"))
     all_runs = runs
     tags = {tag for run in runs for tag in run["tags"]}
     notifications = matching_notifications(runs, operator['watches'])
@@ -412,10 +417,13 @@ def _render_runs(
     transfer_runs = [run for run in runs if show_without_directory or run['run_id']
                      or run['directory'] or run['run_name']]
     overview = route_map(definitions, all_runs, transfer_runs, scheduler, operator, local_runtime_ids,
-                         local_system, map_hosts, admin, lambda rows: _activity_table(rows, include_package=False))
+                         local_system, map_hosts, admin, lambda rows: _activity_table(rows, include_package=False), now,
+                         route_groups or {})
     hidden_errors = [run for run in hidden_runs if "failed" in run["state"]]
-    active = [item for run in transfer_runs for item in run['activity']
-              if item['ended_at_utc'] is None and item['observation'] != 'stale']
+    current_by_run = [[item for item in run['activity']
+                       if item['ended_at_utc'] is None and item['observation'] != 'stale'] for run in transfer_runs]
+    active = [item for attempts in current_by_run for item in attempts]
+    active_count = sum(bool(attempts) for attempts in current_by_run)
     stale = []
     failed = []
     issues = {}
@@ -547,10 +555,16 @@ def _render_runs(
                 a['phase'] == 'transfer' and a['measurement'] == 'recent' and
                 (a.get('progress') or {}).get('rate_bytes_per_second') is not None]
     speed = _format_bytes(sum(measured)) + '/s' if measured else '—'
-    metrics = (f'<div class="metrics"><div class="metric"><span>Current attempts</span><strong>{len(active)}</strong></div>'
-               f'<div class="metric"><span>Failed runs / stale attempts</span><strong>{len(failed)} / {len(stale)}</strong></div>'
-               f'<div class="metric" title="Sum of recent measured payload rates across {len(measured)} attempts">'
-               f'<span>Measured payload rate</span><strong>{speed}</strong></div></div>')
+    failures = sum(run.get('failures_last_48h', 0) for run in runs)
+    metrics = ('<section class="metrics" aria-label="Transfer dashboard">'
+               '<div class="metric" title="Current attempts across all active runs in this view">'
+               f'<span>Current attempts</span><strong>{len(active)}</strong></div>'
+               f'<div class="metric" title="Sum of recent payload rates across {len(measured)} attempts">'
+               f'<span>Current transfer rate</span><strong>{speed}</strong></div>'
+               '<div class="metric" title="Distinct failed attempts and transfer checks in this view">'
+               f'<span>Failures · last 48 hours</span><strong>{failures}</strong></div>'
+               '<div class="metric" title="Runs with at least one current attempt">'
+               f'<span>Active transfers</span><strong>{active_count}</strong></div></section>')
     attention = ''.join(_run_card(name, item, now) for name, item in stale)
     if failed:
         attention += '<ul class="alerts">' + ''.join(
@@ -569,8 +583,8 @@ def _render_runs(
                    + '</section>' + NOTIFICATION_SCRIPT)
     administration = admin_controls(routes, all_runs, issues, operator, local_system) if admin else ''
     return _page(
-        "Landing Zones Transfer Runs", _search_form(query_string, tags, admin) + overview +
-        recent_completions(runs, now) + _heartbeat_section(heartbeats) + administration + metrics + notices +
+        "Landing Zones Transfer Runs", metrics + _search_form(query_string, tags, admin) + overview +
+        _heartbeat_section(heartbeats) + administration + notices +
         '<section id="attention"><h2>Needs attention</h2><div class="run-list">' +
         (attention or '<p class="empty">No failed runs or stale attempts in this view.</p>') + '</div></section>' +
         _scheduler_section(scheduler) + '<section id="history"><h2>Run history</h2>' + controls +
@@ -706,12 +720,13 @@ class MonitoringApplication:
     """Request boundary that queries current database state for every call."""
 
     def __init__(self, database_url, scheduler_state_dir=None, scheduler_runtime_ids=(), admin_token_file=None,
-                 execution_system=None, map_hosts=(), admin_password_file=None):
+                 execution_system=None, map_hosts=(), admin_password_file=None, route_groups=None):
         self.database_url = database_url
         self.scheduler_state_dir = scheduler_state_dir
         self.scheduler_runtime_ids = scheduler_runtime_ids
         self.execution_system = execution_system
         self.map_hosts = map_hosts
+        self.route_groups = route_groups
         self.operator = OperatorState(scheduler_state_dir) if scheduler_state_dir is not None else None
         if admin_password_file and admin_token_file:
             raise ValueError('Configure a password verifier or a legacy administration token')
@@ -837,10 +852,12 @@ class MonitoringApplication:
                 return status, {'Content-Type': 'text/plain; charset=utf-8'} | extra_headers, message
         if path in ('/', '/admin'):
             admin = path == '/admin'
+            now = datetime.now(timezone.utc)
             runs = query_run_summaries(
                 self.database_url,
                 native_runtime_ids=self.scheduler_runtime_ids,
-                include_journey=True,
+                now=now,
+                include_dashboard=True,
                 **{key: values for key, values in filters.items() if key != 'tags'},
             )
             all_definitions = query_route_definitions(self.database_url)
@@ -865,6 +882,8 @@ class MonitoringApplication:
                     local_system=self.execution_system,
                     map_hosts=self.map_hosts,
                     heartbeats=query_route_heartbeats(self.database_url, **heartbeat_filters),
+                    now=now,
+                    route_groups=self.route_groups,
                 ),
             )
         return _json_response({"error": "Not found"}, status=404)
@@ -901,12 +920,13 @@ class SpoolIngestion:
 
 def serve_monitoring(database_url, host="127.0.0.1", port=8080,
                      spools=(), ingest_interval=60, scheduler_state_dir=None, scheduler_runtime_ids=(),
-                     admin_token_file=None, execution_system=None, map_hosts=(), admin_password_file=None):
+                     admin_token_file=None, execution_system=None, map_hosts=(), admin_password_file=None,
+                     route_groups=None):
     """Serve live monitoring pages until interrupted."""
     ingestor = SpoolIngestion(database_url, spools, ingest_interval)
     ingestor.poll(startup=True)
     application = MonitoringApplication(database_url, scheduler_state_dir, scheduler_runtime_ids,
-                                        admin_token_file, execution_system, map_hosts, admin_password_file)
+                                        admin_token_file, execution_system, map_hosts, admin_password_file, route_groups)
 
     class RequestHandler(BaseHTTPRequestHandler):
         def local_transport(self):

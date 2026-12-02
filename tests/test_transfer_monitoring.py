@@ -1474,6 +1474,8 @@ def test_monitoring_tracks_concurrent_attempts_heartbeats_and_history(tmp_path):
     html = app.respond("/")[2]
     assert "panel_A" in html and "incoming" in html and "outgoing" in html
     assert "10 kB/s" in html and "8.9 kB/s" not in html
+    assert '<span>Current attempts</span><strong>3</strong>' in html
+    assert '<span>Active transfers</span><strong>2</strong>' in html
 
     # Ingest a whole-second event after a later microsecond event in the same second.
     add(-0.7, publish, phase="promotion", heartbeat=True)
@@ -1757,7 +1759,7 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
         dict(label="Calc", kind="server", aliases=["controller"]),
         dict(label="uGerm", kind="server", aliases=["analysis"]),
         dict(label="SSI Compute", kind="server", aliases=["recipient.example", "compute"]),
-    ])
+    ], route_groups={'Sequencers': ['pull'], 'KMA routes': ['return']})
     current = datetime.now(timezone.utc).replace(microsecond=0)
     flight_id = str(uuid.uuid4())
     completed_id = str(uuid.uuid4())
@@ -1772,6 +1774,8 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
             message=json.dumps(extra) if extra else None,
         )
 
+    recovered_failure = event(push, completed_id, 'completed-map-run', 'failed', 'transfer',
+                              timedelta(hours=1, minutes=5), 'resolved')
     records = [
         event(pull, flight_id, "panel-flight", "completed", "promotion", timedelta(minutes=2), "priority"),
         event(push, flight_id, "panel-flight", "started", "transfer", timedelta(seconds=6), "priority", {
@@ -1781,11 +1785,15 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
         event(inbound, str(uuid.uuid4()), "panel-return", "started", "transfer", timedelta(seconds=4), "return"),
         event(inbound, str(uuid.uuid4()), "panel-stale", "started", "transfer", timedelta(minutes=3), "priority"),
         event(pull, completed_id, "completed-map-run", "completed", "cleanup", timedelta(hours=2), "resolved"),
+        recovered_failure,
+        replace(recovered_failure, event_id=str(uuid.uuid4())),
         event(push, completed_id, "completed-map-run", "completed", "cleanup", timedelta(hours=1), "resolved"),
         event(finish, completed_id, "completed-map-run", "completed", "cleanup", timedelta(minutes=30), "resolved"),
         event(pull, failed_id, "failed-map-run", "completed", "cleanup", timedelta(minutes=12), "resolved"),
         event(push, failed_id, "failed-map-run", "failed", "promotion", timedelta(minutes=10), "resolved"),
-        event(finish, str(uuid.uuid4()), "recent-panel", "completed", "cleanup", timedelta(hours=47), "archive"),
+        event(push, str(uuid.uuid4()), "old-failure", "failed", "transfer", timedelta(hours=49), "archive"),
+        event(finish, str(uuid.uuid4()), "recent-panel", "completed", "cleanup", timedelta(hours=23), "archive"),
+        event(finish, str(uuid.uuid4()), "yesterday-panel", "completed", "cleanup", timedelta(hours=25), "archive"),
         event(finish, str(uuid.uuid4()), "older-panel", "completed", "cleanup", timedelta(hours=49), "archive"),
     ]
     spool = tmp_path / "map-events.tsv"
@@ -1814,24 +1822,19 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
     assert 'aria-description="Sequencers → Calc · Scanning"' in diagram
     assert 'data-control-scope="routes"' not in diagram
     assert 'panel-flight</a> <time' in diagram
-    labels = diagram.split('<ul class="map-edge-stack" data-edge="1:3"', 1)[1].split('</ul>', 1)[0]
-    assert labels.count('class="map-edge-run"') == 2
-    assert '>panel-flight</a>' in labels and '>panel &amp; parallel</a>' in labels
-    assert 'class="map-edge-phase">Transferring</small>' in labels
-    assert 'class="map-edge-phase">Source cleanup</small>' in labels
-    assert 'panel-return' not in labels
-    assert 'aria-label="Calc → SSI Compute · 1 completed"' in labels
-    assert f'href="/runs/{completed_id}">completed-map-run</a>' in labels
-    assert 'failed-map-run' not in labels
-    reverse_labels = diagram.split('<ul class="map-edge-stack" data-edge="3:1"', 1)[1].split('</ul>', 1)[0]
-    assert reverse_labels.count('class="map-edge-run"') == 1 and '>panel-return</a>' in reverse_labels
-    assert 'aria-label="Sequencers → Calc · 1 completed"' in diagram
-    assert 'aria-label="SSI Compute → SSI Compute · 1 completed"' in diagram
-    assert diagram.count('class="map-edge-stack"') == 4
-    assert 'Completed runs in the last 24 hours' in diagram
+    assert 'class="map-edge-stack"' not in diagram
+    assert '<div class="map-sequencers"><button' in diagram
+    assert '<summary>Sequencers <span>1</span></summary>' in diagram
+    assert '<summary>KMA routes <span>1</span></summary>' in diagram
+    assert '<span>Current attempts</span><strong>3</strong>' in diagram
+    assert '<span>Failures · last 48 hours</span><strong>2</strong>' in diagram
+    assert '<span>Active transfers</span><strong>3</strong>' in diagram
+    assert diagram.index('class="metrics"') < diagram.index('class="map-graph"')
     assert active.count('class="transfer-card"') == 3
+    assert active.count('<details open>') == 3
+    assert 'data-map-layer="active" checked' in active
     assert 'aria-label="25.0% transferred"' in active
-    journey = active.split('>panel-flight</span>', 1)[1].split('<ol class="journey"', 1)[1].split("</ol>", 1)[0]
+    journey = active.split('>panel-flight', 1)[1].split('<ol class="journey"', 1)[1].split("</ol>", 1)[0]
     assert journey.index('Sequencers → Calc') < journey.index('Calc → SSI Compute') < journey.index('finish · delivered')
     assert '<li class="journey-stage completed">' in journey
     assert '<li class="journey-stage active"><span class="stage-status">Transferring' in journey
@@ -1839,7 +1842,13 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
     assert 'remote' not in journey and 'disabled' not in journey
     assert (forward.split('"', 1)[0] + ':active') in active
     recent = recent.split("</section>", 1)[0]
-    assert "recent-panel" in recent and "older-panel" not in recent
+    assert 'data-map-layer="completed" aria-label' in recent
+    assert 'Last 24 hours' in recent and 'recent-panel' in recent
+    assert 'yesterday-panel' not in recent and 'older-panel' not in recent
+    assert f'href="/runs/{completed_id}">completed-map-run</a>' in recent
+    assert '<small class="run-route-group">Sequencers · pull</small>' in recent
+    assert (forward.split('"', 1)[0] + ':completed') in recent
+    assert 'failed-map-run' not in recent
     assert "panel-flight" not in recent and "Completed at (UTC)" in recent
     filtered = app.respond("/", "tag=archive")[2].split('<section id="recent">', 1)[0]
     assert 'value="archive" selected' in filtered and 'value="priority"' in filtered

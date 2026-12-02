@@ -721,7 +721,8 @@ def _run_state(events, definition, definitions, activity, native_runtime_ids):
     return latest["status"]
 
 
-def _event_summary(events, definitions_by_key, definitions, now, native_runtime_ids, include_journey):
+def _event_summary(events, definitions_by_key, definitions, now, native_runtime_ids, include_journey,
+                   include_dashboard):
     latest = events[-1]
     definition = definitions_by_key.get(
         _route_key(latest)
@@ -801,6 +802,13 @@ def _event_summary(events, definitions_by_key, definitions, now, native_runtime_
             latest_failure["message"] if latest_failure is not None else None
         ),
     }
+    if include_dashboard:
+        failures_since = now - timedelta(hours=48)
+        summary['failures_last_48h'] = len({
+            (*_route_key(event), event['attempt_id'] or event['event_id'])
+            for event in events if event['status'] == 'failed'
+            and failures_since <= _parse_event_time(event['event_time_utc']) <= now
+        })
     recently_completed = (include_journey and state == 'completed'
                           and now - timedelta(hours=24) <= _parse_event_time(latest['event_time_utc']) <= now)
     if include_journey and (recently_completed or any(
@@ -927,6 +935,7 @@ def query_run_summaries(
     now=None,
     native_runtime_ids=(),
     include_journey=False,
+    include_dashboard=False,
 ):
     """Query current Transfer Run state plus configured routes never observed."""
     engine = create_monitoring_schema(database_url)
@@ -962,7 +971,8 @@ def query_run_summaries(
         grouped.setdefault(group_key, []).append(event)
 
     summaries = [
-        _event_summary(group_events, definitions_by_key, definitions, now_value, native_runtime_ids, include_journey)
+        _event_summary(group_events, definitions_by_key, definitions, now_value, native_runtime_ids,
+                       include_journey or include_dashboard, include_dashboard)
         for group_events in grouped.values()
     ]
     summaries.extend(

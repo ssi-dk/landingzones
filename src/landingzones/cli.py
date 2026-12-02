@@ -633,6 +633,8 @@ def handle_monitor_serve(args, extra_args):
     map_hosts = config.monitoring_map_hosts
     if map_hosts:
         ingestion['map_hosts'] = map_hosts
+    if route_groups := config.monitoring_route_groups:
+        ingestion['route_groups'] = route_groups
     monitoring_service.serve_monitoring(
         database_url,
         host=host,

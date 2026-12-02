@@ -385,6 +385,18 @@ class Config:
         return groups
 
     @property
+    def monitoring_route_groups(self):
+        """Display groups keyed by label, with connection-name glob patterns."""
+        groups = self._yaml_config.get('monitoring_route_groups', {})
+        if not isinstance(groups, dict) or any(
+            not isinstance(label, str) or not label.strip() or not isinstance(patterns, list)
+            or not patterns or any(not isinstance(pattern, str) or not pattern.strip() for pattern in patterns)
+            for label, patterns in groups.items()
+        ):
+            raise ValueError('monitoring_route_groups must map labels to lists of connection-name patterns')
+        return groups
+
+    @property
     def monitoring_execution_system(self):
         if self._yaml_config.get('execution_schema_version') != 1:
             return None
