@@ -15,8 +15,11 @@ class Progress:
 
     @staticmethod
     def totals(state):
-        return dict(bytes_done=None, bytes_total=state['total_bytes'],
-                    files_total=sum(item['kind'] == 'file' for item in state['manifest'].values()),
+        archive = state.get('label', {}).get('tar_payload')
+        contents = archive['manifest'] if archive else state['manifest']
+        size = sum(item.get('size', 0) for item in contents.values()) if archive else state['total_bytes']
+        return dict(bytes_done=None, bytes_total=size,
+                    files_total=sum(item['kind'] == 'file' for item in contents.values()),
                     rate_bytes_per_second=None, eta_seconds=None)
 
     def __init__(self, state, emit, check=None):

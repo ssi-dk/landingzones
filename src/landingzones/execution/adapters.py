@@ -676,14 +676,19 @@ class RemoteRsyncAdapter(SFTPAdapter):
         argv = ['rsync', '--dirs', '--times', '--chmod=Du+rwx,Fu+rw', '--from0', '--files-from=-',
                 '--temp-dir=' + scratch, '--protect-args', '--timeout=300',
                 '-e', shlex.join(self.pinned_ssh_command()), '--', source, destination]
+        # Tar headers and padding are wire bytes, not logical payload progress.
+        measure_payload = self.step.tar_payload != 'pack'
+        if not measure_payload:
+            argv.insert(1, '--ignore-times')
         # Retain the worker's lock while a surviving rsync can write private staging.
         reporter = getattr(self, 'progress', None)
         if reporter is None:
             subprocess.run(argv, input=entries, check=True, capture_output=True,
                            pass_fds=execution_lock.pass_fds)
             return
-        argv[1:1] = ['--info=progress2,name0', '--outbuf=L', '--no-human-readable']
-        with rsync_progress(reporter.observe) as output:
+        if measure_payload:
+            argv[1:1] = ['--info=progress2,name0', '--outbuf=L', '--no-human-readable']
+        with rsync_progress(reporter.observe if measure_payload else lambda _: None) as output:
             with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.PIPE,
                                   env=dict(os.environ, LC_ALL='C'), pass_fds=execution_lock.pass_fds) as process:
                 try:

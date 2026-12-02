@@ -7,6 +7,7 @@ from fnmatch import fnmatchcase
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import warnings
 
 from landingzones.transfer_events import append_transfer_event, create_transfer_event, new_identifier
@@ -15,6 +16,7 @@ from landingzones.operator_state import OperatorState, SOURCE_CHANGED, TransferI
 from .adapters import adapter, manifest, matches
 from .model import Step, load_settings, load_steps, local_root, name, resolve_local_endpoint
 from .package import ARCHIVED_LABEL, HOLD_MARKER, LABEL, admit, version
+from . import payload_archive
 from .route_heartbeat import check_due_heartbeat
 from .source import Source
 from .progress import Progress, phase_heartbeat
@@ -130,7 +132,8 @@ class Executor:
                 intake_step = replace(step, identifiers='intake:' + step.identifiers, source=str(source.parent), destination=step.source,
                                       adapter='local', operation=intake['operation'],
                                       readiness_policy='marker_file' if step.readiness_marker else 'producer_marker',
-                                      publication_group='', publication_directory_mode='', archive_handoff_label=False)
+                                      publication_group='', publication_directory_mode='', archive_handoff_label=False,
+                                      tar_payload='')
                 admission_step = intake_step
         for work in ([intake_step] if intake_step else []) + [step]:
             if not work.source.startswith(('ssh://', 'sftp://')) and not work.destination.startswith(('ssh://', 'sftp://', 'ena://')):
@@ -167,6 +170,10 @@ class Executor:
             previous = dict(rescan_label, manifest=contents, content_version=version(contents))
         label = admit(contents, previous, step.admission_policy, request.get('itinerary'),
                       verification=step.verification)
+        if step.tar_payload == 'unpack':
+            archive = payload_archive.handoff_manifest(previous, contents)
+            if archive is not None:
+                label['tar_payload'] = archive
         if archived is not None:
             label['source_metadata'] = {'archived_handoff_label': archived}
         previous_tags = label.get('tags', [])
@@ -577,19 +584,46 @@ class Executor:
                 if source.inspect(payload) != state['manifest']:
                     raise ValueError(SOURCE_CHANGED[0])
                 cache = self.store.root / 'source-cache' / work['step_id']
+                accepted = state['manifest']
+                output = accepted
+                label = copy.deepcopy(state['label'])
                 if step.rsync_source_pull:
                     with transport.staging_directory(stage) as path:
-                        source.transport.pull_directory(payload, path, state['manifest'], self.store.execution_lock)
+                        source.transport.pull_directory(payload, path, accepted, self.store.execution_lock)
+                elif step.tar_payload == 'pack':
+                    if not source.ready(payload):
+                        raise ValueError(f'Producer completion marker {step.required_marker} is required')
+                    marker = step.required_marker if step.required_marker in accepted else None
+                    local_root(str(cache))
+                    if cache.exists():
+                        shutil.rmtree(cache)
+                    cache.mkdir(parents=True, mode=0o700)
+                    try:
+                        payload_archive.pack(source.root / payload, cache, accepted, marker, check_transfer_control)
+                        output = manifest(cache, step.verification)
+                        if marker and not matches({marker: output[marker]}, {marker: accepted[marker]}, step.verification):
+                            raise ValueError(SOURCE_CHANGED[1])
+                        check_transfer_control()
+                        transport.push_directory(cache, stage, output, self.store.execution_lock)
+                    finally:
+                        shutil.rmtree(cache)
+                    label['tar_payload'] = {'manifest': accepted, 'marker': marker}
+                elif step.tar_payload == 'unpack' and 'tar_payload' in label:
+                    archive = label.pop('tar_payload')
+                    output = archive['manifest']
+                    with transport.staging_directory(stage) as path:
+                        payload_archive.unpack(source.root / payload, path, archive, accepted, check_transfer_control)
                 elif step.rsync_destination_push:
-                    transport.push_directory(source.root / payload, stage, state['manifest'], self.store.execution_lock)
+                    transport.push_directory(source.root / payload, stage, accepted, self.store.execution_lock)
                 else:
-                    local = source.materialize(payload, cache, state['manifest'])
-                    transport.copy(local, stage, state['manifest'])
-                if source.inspect(payload) != state['manifest']:
+                    local = source.materialize(payload, cache, accepted)
+                    transport.copy(local, stage, accepted)
+                if source.inspect(payload) != accepted:
                     raise ValueError(SOURCE_CHANGED[1])
-                if not matches(transport.inspect(stage), state['manifest'], step.verification):
+                if not matches(transport.inspect(stage), output, step.verification):
                     raise ValueError('Staging verification failed')
-                label = copy.deepcopy(state['label'])
+                if output is not accepted:
+                    label.update(manifest=output, content_version=version(output))
                 label['history'].append({'connection': step.flow_group, 'transfer_id': state['request_id'],
                                          'staged_at': now(), 'event': 'handoff_prepared'})
                 itinerary = label.get('itinerary', [])
@@ -598,10 +632,9 @@ class Executor:
                     'on_plan' if observed == itinerary[:len(observed)] else 'discrepancy')
                 transport.write_label(stage, label)
                 if step.applies_publication_permissions and not step.durable_remote_publication:
-                    transport.prepare_publication(stage, state['manifest'])
+                    transport.prepare_publication(stage, output)
                 work['output_label'] = label
                 if cache.exists():
-                    import shutil
                     shutil.rmtree(cache)
                 progress.verified()
                 work['staged'] = True
@@ -611,13 +644,14 @@ class Executor:
             return
         if self._operator_stop(state, work):
             return
+        published_manifest = work['output_label']['manifest'] if step.tar_payload else state['manifest']
         def clean():
             with adapter(step, self.settings) as transport, Source(source_step, self.settings) as source:
                 stage = transport.stage_name(work['step_id'])
-                if not matches(transport.inspect(stage), state['manifest'], step.verification):
+                if not matches(transport.inspect(stage), published_manifest, step.verification):
                     raise ValueError('Staging changed; cleanup refused')
                 if step.applies_publication_permissions:
-                    transport.prepare_publication(stage, state['manifest'])
+                    transport.prepare_publication(stage, published_manifest)
                 if hasattr(transport, 'check_move_publication'):
                     transport.check_move_publication(stage, payload)
                 work['cleanup_intent'] = True
@@ -639,17 +673,17 @@ class Executor:
                         transport.archive_label(stage)
                     if step.batched_publication:
                         if step.archive_handoff_label:
-                            transport.prepare_verified_publication(stage, state['manifest'], work['output_label'], label_name)
+                            transport.prepare_verified_publication(stage, published_manifest, work['output_label'], label_name)
                         else:
-                            transport.prepare_verified_publication(stage, state['manifest'], work['output_label'])
+                            transport.prepare_verified_publication(stage, published_manifest, work['output_label'])
                     else:
-                        if not matches(transport.inspect(stage), state['manifest'], step.verification):
+                        if not matches(transport.inspect(stage), published_manifest, step.verification):
                             raise ValueError('Staging changed; publication refused')
                         if step.applies_publication_permissions or remote_move:
                             if step.archive_handoff_label:
-                                transport.prepare_publication(stage, state['manifest'], label_name)
+                                transport.prepare_publication(stage, published_manifest, label_name)
                             else:
-                                transport.prepare_publication(stage, state['manifest'])
+                                transport.prepare_publication(stage, published_manifest)
                     work['promotion_intent'] = True
                     self.store.save(state)
                     receipt = transport.promote(stage, payload)

@@ -11,6 +11,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import tarfile
 
 import pytest
 import yaml
@@ -18,6 +19,7 @@ import yaml
 from landingzones.execution.engine import Executor
 from landingzones.execution.adapters import LocalAdapter
 from landingzones.execution import adapters, source as source_module
+from landingzones.execution.payload_archive import ARCHIVE
 from landingzones.execution import route_heartbeat, ssh_filesystem
 from landingzones.execution.package import ARCHIVED_LABEL, HOLD_MARKER, LABEL, admit
 from landingzones.execution.storage import TransferBusy
@@ -1230,6 +1232,84 @@ def test_archive_transport_is_not_silently_excluded_as_metadata(setup):
     write()
     with pytest.raises(ValueError, match='Legacy archive'):
         Executor(config).submit(request)
+
+
+@pytest.mark.parametrize('marker,verification', [('Copy_complete.txt', 'size'), ('', 'checksum')])
+def test_native_tar_handoff_keeps_marker_separate_until_final_delivery(setup, monkeypatch, marker, verification):
+    root, payload, rows, write, config, _ = setup
+    gid = (root / 'a').stat().st_gid
+    group = grp.getgrgid(gid).gr_name
+    rows[0].update(destination='sftp://receiver@example.invalid' + str(root / 'a'),
+                   adapter='rsync', operation='copy', credential_ref='test', verification=verification,
+                   readiness_policy='marker_file' if marker else 'managed_ready', readiness_marker=marker,
+                   tar_payload='pack', publication_group=group, publication_directory_mode='2775')
+    local_rsync_shell(root, monkeypatch)
+    write()
+    credentials(config)
+    executor = Executor(config)
+    handoff = root / 'a' / payload.name
+    (payload / 'empty-directory' / 'nested.txt').write_text('nested')
+
+    if marker:
+        assert executor.discover('a')['scan']['folders'] == 0
+        assert not handoff.exists() and not (executor.store.root / 'source-cache').exists()
+        (payload / marker).write_text('producer finished')
+    sent, = executor.discover('a')['results']
+    assert sent['status'] == 'completed'
+    assert (payload / 'data.txt').read_text() == 'accepted data'
+    assert {path.name for path in handoff.iterdir()} == {ARCHIVE, LABEL, *([marker] if marker else [])}
+    with tarfile.open(handoff / ARCHIVE, 'r:') as archive:
+        assert set(archive.getnames()) == {'data.txt', 'empty.txt', 'empty-directory', 'empty-directory/nested.txt'}
+    envelope = json.loads((handoff / LABEL).read_text())
+    assert envelope['tar_payload']['marker'] == (marker or None)
+    if marker:
+        assert (handoff / marker).read_text() == 'producer finished'
+
+    rows[0].update(identifiers='deliver', flow_group='deliver', source=str(root / 'a'), destination=str(root / 'b'),
+                   adapter='local', operation='move', credential_ref='', readiness_policy='managed_ready',
+                   readiness_marker='', tar_payload='unpack', archive_handoff_label='TRUE')
+    write()
+    real_promote = LocalAdapter.promote
+    promotions = []
+
+    def check_staged(transport, relative, run_name):
+        private_run = (transport.root / relative).resolve()
+        assert not (transport.root / run_name).exists()
+        assert not (private_run / ARCHIVE).exists()
+        assert (private_run / 'data.txt').read_text() == 'accepted data'
+        promotions.append(relative)
+        if marker and len(promotions) == 1:
+            raise OSError('interrupted before promotion')
+        return real_promote(transport, relative, run_name)
+
+    monkeypatch.setattr(LocalAdapter, 'promote', check_staged)
+    receiver = Executor(config)
+    delivered, = receiver.discover('deliver')['results']
+    if marker:
+        assert delivered['status'] == 'blocked' and not handoff.exists()
+        delivered = receiver.resume(delivered['request_id'])
+        assert len(promotions) == 2 and promotions[0] == promotions[1]
+    assert delivered['status'] == 'completed' and delivered['run_id'] == sent['run_id']
+    final = root / 'b' / payload.name
+    assert not handoff.exists() and not (final / ARCHIVE).exists()
+    assert (final / 'data.txt').read_text() == 'accepted data'
+    assert (final / 'empty-directory' / 'nested.txt').read_text() == 'nested'
+    assert (final / 'empty.txt').stat().st_size == 0
+    if marker:
+        assert (final / marker).read_text() == 'producer finished'
+    label = json.loads((final / ARCHIVED_LABEL).read_text())
+    assert label['manifest'] == envelope['tar_payload']['manifest']
+    assert 'tar_payload' not in label
+    assert all(path.stat().st_gid == gid for path in final.rglob('*'))
+
+
+def test_unpack_route_delivers_existing_plain_handoff(setup):
+    root, payload, rows, write, config, request = setup
+    rows[0].update(tar_payload='unpack', operation='move')
+    write()
+    assert Executor(config).submit(request)['status'] == 'completed'
+    assert not payload.exists()
+    assert (root / 'a' / payload.name / 'data.txt').read_text() == 'accepted data'
 
 
 @pytest.mark.parametrize('raw', ['{unknown format', 'null'])

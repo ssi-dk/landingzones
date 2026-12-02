@@ -34,6 +34,7 @@ class Step:
     publication_directory_mode: str = ''
     archive_handoff_label: bool = False
     readiness_marker: str = ''
+    tar_payload: str = ''
 
     @property
     def required_marker(self):
@@ -75,6 +76,8 @@ class Step:
             del value['archive_handoff_label']
         if not self.readiness_marker:
             del value['readiness_marker']
+        if not self.tar_payload:
+            del value['tar_payload']
         return value
 
 
@@ -265,6 +268,13 @@ def load_steps(settings, *, validate_credentials=True):
                     raise ValueError('readiness_marker must be one non-reserved filename at the root of the run folder')
             elif marker:
                 raise ValueError('readiness_marker requires readiness_policy=marker_file')
+            if step.tar_payload not in ('', 'pack', 'unpack'):
+                raise ValueError('tar_payload must be pack or unpack')
+            if step.tar_payload == 'pack' and (not step.rsync_destination_push or step.operation != 'copy'):
+                raise ValueError('tar_payload=pack requires a local-to-remote rsync copy')
+            if step.tar_payload == 'unpack' and (step.adapter != 'local'
+                                                or '://' in step.source or '://' in step.destination):
+                raise ValueError('tar_payload=unpack requires a local source and destination')
             if step.publication_group and (step.adapter not in ('local', 'rsync', 'sftp') or step.destination.startswith('ssh://')
                                           or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}', step.publication_group)):
                 raise ValueError('publication_group requires a valid group for a local or SFTP destination')
