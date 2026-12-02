@@ -141,7 +141,7 @@ progress { width:100%; height:.44rem; display:block; accent-color:var(--teal); m
 th,td { border-bottom:1px solid var(--line); padding:.55rem .65rem; vertical-align:top; text-align:left; }
 th { font-weight:650; background:#eef3f0; white-space:nowrap; } .nowrap { white-space:nowrap; font-variant-numeric:tabular-nums; }
 td { overflow-wrap:anywhere; } td progress { min-width:5rem; }
-.transfer-paths th:nth-child(n+2) { width:42%; }
+.transfer-paths th:nth-child(2),.transfer-paths th:nth-child(3) { width:34%; }
 .transfer-paths code { overflow-wrap:anywhere; }
 .progress-complete {color:var(--teal);} .progress-active {color:var(--amber);} .progress-failed {color:var(--red);}
 .trace { margin:.65rem 0; font-size:.84rem; } .alerts { padding:0; margin:0; list-style:none; }
@@ -578,7 +578,39 @@ def _render_runs(
 
 
 
-def _transfer_paths(timeline):
+def _transfer_path_cell(path):
+    endpoint = ''
+    if path and '://' in path:
+        try:
+            address = urlsplit(path)
+        except ValueError:
+            address = None
+        if address and address.netloc:
+            account, separator, host = address.netloc.rpartition('@')
+            endpoint = account.split(':', 1)[0] + separator + host
+            path = address.path or '/'
+    return f'<code>{escape(path or "—")}</code>' + (f'<small>{escape(endpoint)}</small>' if endpoint else '')
+
+
+def _detail_event_status(event, fields, resolved):
+    if _is_source_rescan(event, fields):
+        return 'warning'
+    if event['status'] == 'failed' and (*_route_key(event), event['attempt_id']) in resolved:
+        return 'warning (originally failed)'
+    return event['status']
+
+
+def _detail_event_diagnostic(event, fields):
+    diagnostic = event['reason_code'] or ''
+    if event['exit_code'] is not None:
+        diagnostic = f"{diagnostic} exit={event['exit_code']}".strip()
+    message = fields.get('detail', event['message'])
+    if isinstance(message, str) and message:
+        diagnostic = f'{diagnostic} {message}'.strip()
+    return diagnostic
+
+
+def _transfer_paths(timeline, resolved):
     paths = {}
     for event in timeline:
         source, destination = event['source_path'], event['destination_path']
@@ -589,19 +621,29 @@ def _transfer_paths(timeline):
             folder = '/' + event['run_name']
             source = source.rstrip('/') + folder if source else None
             destination = destination.rstrip('/') + folder if destination else None
-        paths[(*_route_key(event), source, destination)] = None
+        paths[(*_route_key(event), source, destination)] = event
     heading = '<h2>Transfer paths</h2>'
     if not paths:
         return heading + '<p class="empty">No paths were recorded for this run.</p>'
-    rows = ''.join(
-        f'<tr><td>{escape(route)}<small>{escape(system)}</small></td>'
-        f'<td><code>{escape(source or "—")}</code></td>'
-        f'<td><code>{escape(destination or "—")}</code></td></tr>'
-        for _, system, route, source, destination in paths
-    )
+    rows = []
+    for (_, system, route, source, destination), event in paths.items():
+        fields = _message_fields(event)
+        status = _detail_event_status(event, fields, resolved)
+        phase = 'publication' if event['phase'] == 'promotion' else event['phase']
+        diagnostic = _detail_event_diagnostic(event, fields)
+        status_class = _progress_class('in progress' if status == 'started' else status)
+        if status.startswith('warning'):
+            status_class = 'progress-active'
+        rows.append(
+            f'<tr><td>{escape(route)}<small>{escape(system)}</small></td>'
+            f'<td>{_transfer_path_cell(source)}</td><td>{_transfer_path_cell(destination)}</td>'
+            f'<td><strong class="{status_class}">{escape(status.capitalize())}</strong>'
+            f'<small>{escape(phase.capitalize())}</small>'
+            + (f'<small>{escape(diagnostic)}</small>' if diagnostic else '') + '</td></tr>'
+        )
     return (heading + '<div class="table-scroll"><table class="transfer-paths"><thead>'
-            '<tr><th>Route</th><th>From path</th><th>To path</th></tr></thead>'
-            f'<tbody>{rows}</tbody></table></div>')
+            '<tr><th>Hop</th><th>From path</th><th>To path</th><th>Last status</th></tr></thead>'
+            '<tbody>' + ''.join(rows) + '</tbody></table></div>')
 
 
 def _render_detail(detail, queried_at_utc=None):
@@ -612,26 +654,15 @@ def _render_detail(detail, queried_at_utc=None):
         if event["status"] == "started" and (fields.get("heartbeat") is True
                 or isinstance(fields.get("progress"), dict) and fields["progress"].get("bytes_done") is not None):
             continue
-        diagnostic = event["reason_code"] or ""
-        if event["exit_code"] is not None:
-            diagnostic = "{0} exit={1}".format(diagnostic, event["exit_code"]).strip()
-        message = fields.get("detail", event["message"])
-        if isinstance(message, str) and message:
-            diagnostic = "{0} {1}".format(diagnostic, message).strip()
-        status = event['status']
-        if _is_source_rescan(event, fields):
-            status = 'warning'
-        elif status == 'failed' and (*_route_key(event), event['attempt_id']) in resolved:
-            status = 'warning (originally failed)'
         rows.append(
             "<tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td>"
             "<td>{4}</td><td>{5}</td></tr>".format(
                 escape(event["event_time_utc"]),
                 escape(event["transfer_identifier"]),
-                escape(status),
+                escape(_detail_event_status(event, fields, resolved)),
                 escape(event["phase"]),
                 escape(event["attempt_id"] or ""),
-                escape(diagnostic),
+                escape(_detail_event_diagnostic(event, fields)),
             )
         )
     table = (
@@ -641,7 +672,7 @@ def _render_detail(detail, queried_at_utc=None):
     ).format("".join(rows))
     return _page(
         "Transfer Run {0}".format(detail["run_id"]),
-        '<p><a href="/">All runs</a></p>' + _transfer_paths(detail['timeline']) +
+        '<p><a href="/">All runs</a></p>' + _transfer_paths(detail['timeline'], resolved) +
         '<h2>Phase attempts</h2>' +
         _activity_table([(None, item) for item in reversed(detail["attempts"])], False) +
         '<h2>Lifecycle events</h2><div class="table-scroll">' + table + '</div>',

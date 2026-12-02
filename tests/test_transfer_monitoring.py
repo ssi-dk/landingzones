@@ -1497,6 +1497,7 @@ def test_run_details_show_full_paths_for_each_observed_route(tmp_path):
     spool = tmp_path / 'events.tsv'
     run_id = str(uuid.uuid4())
     run_name = 'run_42'
+    publish_attempt = str(uuid.uuid4())
     events = [
         create_transfer_event(
             'receive', 'receiver', 'runtime', 'operator', 'completed', 'cleanup',
@@ -1507,11 +1508,14 @@ def test_run_details_show_full_paths_for_each_observed_route(tmp_path):
         *[
             create_transfer_event(
                 'publish', 'receiver', 'runtime', 'operator', status, 'transfer',
-                run_id=run_id, attempt_id=str(uuid.uuid4()), run_name=run_name,
-                source_path='/incoming/', destination_path='ssh://operator@archive:2222/projects/',
-                event_time_utc=stamp,
+                run_id=run_id, attempt_id=publish_attempt, run_name=run_name,
+                source_path='/incoming/', destination_path='sftp://operator@archive:2222/projects/',
+                event_time_utc=stamp, message=message,
             )
-            for status, stamp in [('started', '2026-01-05T12:00:01Z'), ('completed', '2026-01-05T12:00:02Z')]
+            for status, stamp, message in [
+                ('started', '2026-01-05T12:00:01Z', ''),
+                ('failed', '2026-01-05T12:00:02Z', 'Permission denied <archive>'),
+            ]
         ],
     ]
     spool.write_text(EVENT_HEADER + '\n' + '\n'.join(map(event_to_tsv_row, events)) + '\n')
@@ -1520,10 +1524,17 @@ def test_run_details_show_full_paths_for_each_observed_route(tmp_path):
     status, _, html = MonitoringApplication(database).respond(f'/runs/{run_id}')
     assert status == 200
     paths = html.split('<table class="transfer-paths">', 1)[1].split('</table>', 1)[0]
-    assert '<th>From path</th><th>To path</th>' in paths
-    assert f'<code>sequencer:/runs &amp; checks/{run_name}</code>' in paths
-    assert paths.count(f'<code>/incoming/{run_name}</code>') == 2
-    assert paths.count(f'<code>ssh://operator@archive:2222/projects/{run_name}</code>') == 1
+    assert '<th>From path</th><th>To path</th><th>Last status</th>' in paths
+    received, published, end = paths.split('<tbody>', 1)[1].split('</tr>')
+    assert end == '</tbody>'
+    assert f'<code>sequencer:/runs &amp; checks/{run_name}</code>' in received
+    assert f'<code>/incoming/{run_name}</code>' in received
+    assert 'class="progress-complete">Completed</strong>' in received
+    assert f'<code>/incoming/{run_name}</code>' in published
+    assert f'<code>/projects/{run_name}</code><small>operator@archive:2222</small>' in published
+    assert 'class="progress-failed">Failed</strong><small>Transfer</small>' in published
+    assert '<small>Permission denied &lt;archive&gt;</small>' in published
+    assert 'sftp://' not in paths
     assert f'{run_name}/{run_name}' not in paths
 
 
