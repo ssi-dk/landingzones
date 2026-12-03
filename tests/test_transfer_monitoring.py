@@ -1474,7 +1474,7 @@ def test_monitoring_tracks_concurrent_attempts_heartbeats_and_history(tmp_path):
     html = app.respond("/")[2]
     assert "panel_A" in html and "incoming" in html and "outgoing" in html
     assert "10 kB/s" in html and "8.9 kB/s" not in html
-    assert '<span>Current attempts</span><strong>3</strong>' in html
+    assert '<span>Successes · last 48 hours</span><strong>0</strong>' in html
     assert '<span>Active transfers</span><strong>2</strong>' in html
 
     # Ingest a whole-second event after a later microsecond event in the same second.
@@ -1789,7 +1789,7 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
                    destination="sftp://operator@127.0.0.1:22247/outgoing")
     finish = replace(pull, identifier="finish", system="compute", source="/outgoing", destination="/delivered",
                      is_end_point=True)
-    inbound = replace(push, identifier="return", source="sftp://operator@127.0.0.1:22247/incoming",
+    inbound = replace(push, identifier="return", source="operator@ssicompute:/incoming",
                       destination="/returned")
     parallel = replace(push, identifier="parallel", source="/parallel")
     remote = replace(pull, identifier="remote", system="analysis", source="/outgoing", destination="/archive")
@@ -1804,7 +1804,7 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
         dict(label="Sequencers", kind="sequencer", aliases=["127.0.0.1:22240"]),
         dict(label="Calc", kind="server", aliases=["controller"]),
         dict(label="uGerm", kind="server", aliases=["analysis"]),
-        dict(label="SSI Compute", kind="server", aliases=["127.0.0.1:22247", "compute"]),
+        dict(label="SSI Compute", kind="server", aliases=["127.0.0.1:22247", "compute", "ssicompute"]),
     ], route_groups={'Sequencers': ['pull'], 'KMA routes': ['return']})
     current = datetime.now(timezone.utc).replace(microsecond=0)
     flight_id = str(uuid.uuid4())
@@ -1844,6 +1844,7 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
         event(push, str(uuid.uuid4()), "old-failure", "failed", "transfer", timedelta(hours=49), "archive"),
         event(finish, str(uuid.uuid4()), "recent-panel", "completed", "cleanup", timedelta(hours=23), "archive"),
         event(finish, str(uuid.uuid4()), "yesterday-panel", "completed", "cleanup", timedelta(hours=25), "archive"),
+        event(pull, str(uuid.uuid4()), "waiting-panel", "completed", "cleanup", timedelta(hours=26), "archive"),
         event(finish, str(uuid.uuid4()), "older-panel", "completed", "cleanup", timedelta(hours=49), "archive"),
         event(disabled, retired_id, "retired-panel", "completed", "cleanup", timedelta(hours=49), "archive"),
     ]
@@ -1885,7 +1886,7 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
     assert 'class="map-flow-grid map-flow-top"' in diagram
     assert '<summary>Sequencers <span>1</span></summary>' in diagram
     assert '<summary>KMA routes <span>1</span></summary>' in diagram
-    assert '<span>Current attempts</span><strong>3</strong>' in diagram
+    assert '<span>Successes · last 48 hours</span><strong>4</strong>' in diagram
     assert '<span>Failures · last 48 hours</span><strong>2</strong>' in diagram
     assert '<span>Active transfers</span><strong>3</strong>' in diagram
     assert diagram.index('class="metrics"') < diagram.index('class="map-flow-grid map-flow-top"')
@@ -1934,6 +1935,7 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
     assert 'panel-flight' not in recent and 'title="Completed ' in recent and ' UTC"' in recent
     filtered = app.respond("/", "tag=archive")[2].split('<section id="recent">', 1)[0]
     assert 'value="archive" selected' in filtered and 'value="priority"' in filtered
+    assert '<span>Successes · last 48 hours</span><strong>2</strong>' in filtered
     assert 'aria-description="Calc → SSI Compute · Transfer in progress"' in filtered
     assert "panel-flight" not in filtered
     assert 'map-flow-arrow active' not in filtered

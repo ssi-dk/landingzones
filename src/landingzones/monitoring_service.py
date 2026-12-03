@@ -9,7 +9,7 @@ from ipaddress import ip_address
 import logging
 import math
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
 
 from landingzones.scheduler_status import read_scheduler_status
@@ -562,10 +562,16 @@ def _render_runs(
                 a['phase'] == 'transfer' and a['measurement'] == 'recent' and
                 (a.get('progress') or {}).get('rate_bytes_per_second') is not None]
     speed = _format_bytes(sum(measured)) + '/s' if measured else '—'
+    since = now - timedelta(hours=48)
+    successes = sum(
+        1 for run, attempts in zip(transfer_runs, current_by_run)
+        if run['run_id'] and run['state'] == 'completed' and not attempts and run['completed_at_utc']
+        and since <= datetime.fromisoformat(run['completed_at_utc']) <= now
+    )
     failures = sum(run.get('failures_last_48h', 0) for run in runs)
     metrics = ('<section class="metrics" aria-label="Transfer dashboard">'
-               '<div class="metric" title="Current attempts across all active runs in this view">'
-               f'<span>Current attempts</span><strong>{len(active)}</strong></div>'
+               '<div class="metric" title="Successfully completed runs in this view">'
+               f'<span>Successes · last 48 hours</span><strong>{successes}</strong></div>'
                f'<div class="metric" title="Sum of recent payload rates across {len(measured)} attempts">'
                f'<span>Current transfer rate</span><strong>{speed}</strong></div>'
                '<div class="metric" title="Distinct failed attempts and transfer checks in this view">'

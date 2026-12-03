@@ -29,8 +29,8 @@ def now():
 
 def _matches_receipt(existing, plan):
     keys = [plan['receipt_key']]
-    if plan['previous_copy_key'] is not None and existing['status'] == 'completed':
-        keys.append(plan['previous_copy_key'])
+    if existing['status'] == 'completed':
+        keys.extend(plan['previous_copy_keys'])
     previous_key = existing.get('receipt_key')
     if previous_key in keys:
         return True
@@ -194,9 +194,16 @@ class Executor:
                          identity, label['content_version'], payload]
         # Retained copies already delivered by an ungrouped route must not be
         # submitted again just because new deliveries now inherit a group.
-        previous_copy_key = None
+        previous_copy_keys = []
         if step.operation == 'copy' and step.publication_directory_mode and not adapter_request:
-            previous_copy_key = json.dumps(receipt_parts, sort_keys=True)
+            previous_copy_keys.append(json.dumps(receipt_parts, sort_keys=True))
+        if step.operation == 'move' and step.rsync_destination_push:
+            # Keep completed copies discoverable as history after changing a route to a move.
+            copy_parts = [*receipt_parts[:4], 'copy', *receipt_parts[5:]]
+            previous_copy_keys.append(json.dumps(copy_parts, sort_keys=True))
+            if step.publication_group:
+                copy_parts.append({'publication_group': step.publication_group})
+                previous_copy_keys.append(json.dumps(copy_parts, sort_keys=True))
         if step.publication_group:
             receipt_parts.append({'publication_group': step.publication_group})
         # Preserve existing receipt identities for routes without external submissions.
@@ -204,7 +211,7 @@ class Executor:
             receipt_parts.append(adapter_request)
         receipt_key = json.dumps(receipt_parts, sort_keys=True)
         return {'payload_name': payload, 'manifest': contents, 'label': label,
-                'receipt_key': receipt_key, 'previous_copy_key': previous_copy_key,
+                'receipt_key': receipt_key, 'previous_copy_keys': previous_copy_keys,
                 'connection': step.record(), 'adapter_request': adapter_request,
                 'intake': intake_step.record() if intake_step else None}
 
@@ -696,7 +703,7 @@ class Executor:
                 elif remote_move:
                     # Losing a rename acknowledgement is ambiguous if the consumer
                     # already collected the output. Retain the source for reconciliation.
-                    if not transport.exists(payload) or transport.inspect(payload) != state['manifest']:
+                    if not transport.exists(payload) or transport.inspect(payload) != published_manifest:
                         raise ValueError('Remote delivery cannot be confirmed after interruption; source retained')
                     label = transport.read_file(transport.path(payload) + '/' + label_name)
                     if json.loads(label) != work['output_label']:

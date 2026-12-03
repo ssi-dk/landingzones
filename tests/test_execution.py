@@ -16,7 +16,7 @@ import tarfile
 import pytest
 import yaml
 
-from landingzones.execution.engine import Executor
+from landingzones.execution.engine import Executor, _matches_receipt
 from landingzones.execution.adapters import LocalAdapter
 from landingzones.execution import adapters, source as source_module
 from landingzones.execution.payload_archive import ARCHIVE
@@ -1235,15 +1235,22 @@ def test_archive_transport_is_not_silently_excluded_as_metadata(setup):
 
 
 @pytest.mark.parametrize('marker,verification', [('Copy_complete.txt', 'size'), ('', 'checksum')])
-def test_native_tar_handoff_keeps_marker_separate_until_final_delivery(setup, monkeypatch, marker, verification):
+@pytest.mark.parametrize('operation', ['copy', 'move'])
+def test_native_tar_handoff_keeps_marker_separate_until_final_delivery(setup, monkeypatch, marker, verification, operation):
     root, payload, rows, write, config, _ = setup
     gid = (root / 'a').stat().st_gid
-    group = grp.getgrgid(gid).gr_name
     rows[0].update(destination='sftp://receiver@example.invalid' + str(root / 'a'),
-                   adapter='rsync', operation='copy', credential_ref='test', verification=verification,
+                   adapter='rsync', operation=operation, credential_ref='test', verification=verification,
                    readiness_policy='marker_file' if marker else 'managed_ready', readiness_marker=marker,
-                   tar_payload='pack', publication_group=group, publication_directory_mode='2775')
-    local_rsync_shell(root, monkeypatch)
+                   tar_payload='pack')
+    local_ssh_shell(root, monkeypatch)
+
+    def copy_tar_payload(self, source, destination, scratch, accepted, execution_lock):
+        target = Path(destination.split(':', 1)[1])
+        for filename in accepted:
+            shutil.copyfile(Path(source) / filename, target / filename)
+
+    monkeypatch.setattr(adapters.RemoteRsyncAdapter, 'copy_manifest', copy_tar_payload)
     write()
     credentials(config)
     executor = Executor(config)
@@ -1254,9 +1261,28 @@ def test_native_tar_handoff_keeps_marker_separate_until_final_delivery(setup, mo
         assert executor.discover('a')['scan']['folders'] == 0
         assert not handoff.exists() and not (executor.store.root / 'source-cache').exists()
         (payload / marker).write_text('producer finished')
-    sent, = executor.discover('a')['results']
+    if operation == 'move':
+        promote = adapters.RemoteRsyncAdapter.promote
+
+        def lose_acknowledgement(transport, relative, run_name):
+            promote(transport, relative, run_name)
+            raise OSError('publication acknowledgement lost')
+
+        with monkeypatch.context() as patch:
+            patch.setattr(adapters.RemoteRsyncAdapter, 'promote', lose_acknowledgement)
+            interrupted, = executor.discover('a')['results']
+        assert interrupted['status'] == 'blocked' and handoff.is_dir() and payload.is_dir()
+        sent = executor.resume(interrupted['request_id'])
+    else:
+        sent, = executor.discover('a')['results']
+        assert (payload / 'data.txt').read_text() == 'accepted data'
+        rows[0]['operation'] = 'move'
+        write()
+        repeated, = Executor(config).discover('a')['results']
+        assert repeated['request_id'] == sent['request_id']
+        assert (payload / 'data.txt').read_text() == 'accepted data'
     assert sent['status'] == 'completed'
-    assert (payload / 'data.txt').read_text() == 'accepted data'
+    assert payload.exists() == (operation == 'copy')
     assert {path.name for path in handoff.iterdir()} == {ARCHIVE, LABEL, *([marker] if marker else [])}
     with tarfile.open(handoff / ARCHIVE, 'r:') as archive:
         assert set(archive.getnames()) == {'data.txt', 'empty.txt', 'empty-directory', 'empty-directory/nested.txt'}
@@ -1301,6 +1327,23 @@ def test_native_tar_handoff_keeps_marker_separate_until_final_delivery(setup, mo
     assert label['manifest'] == envelope['tar_payload']['manifest']
     assert 'tar_payload' not in label
     assert all(path.stat().st_gid == gid for path in final.rglob('*'))
+
+
+def test_completed_grouped_copy_receipt_matches_the_new_remote_move(setup):
+    root, _, rows, write, config, request = setup
+    group = grp.getgrgid((root / 'a').stat().st_gid).gr_name
+    rows[0].update(destination='sftp://receiver@example.invalid' + str(root / 'a'),
+                   adapter='rsync', operation='copy', credential_ref='test',
+                   publication_group=group, publication_directory_mode='2775')
+    write()
+    credentials(config)
+    copy = Executor(config).preflight(request)
+    rows[0]['operation'] = 'move'
+    write()
+    move = Executor(config).preflight(request)
+    receipt = {'receipt_key': copy['receipt_key'], 'manifest': copy['manifest']}
+    assert _matches_receipt(dict(receipt, status='completed'), move)
+    assert not _matches_receipt(dict(receipt, status='blocked'), move)
 
 
 def test_unpack_route_delivers_existing_plain_handoff(setup):

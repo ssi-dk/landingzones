@@ -270,8 +270,8 @@ def load_steps(settings, *, validate_credentials=True):
                 raise ValueError('readiness_marker requires readiness_policy=marker_file')
             if step.tar_payload not in ('', 'pack', 'unpack'):
                 raise ValueError('tar_payload must be pack or unpack')
-            if step.tar_payload == 'pack' and (not step.rsync_destination_push or step.operation != 'copy'):
-                raise ValueError('tar_payload=pack requires a local-to-remote rsync copy')
+            if step.tar_payload == 'pack' and not step.rsync_destination_push:
+                raise ValueError('tar_payload=pack requires a local-to-remote rsync transfer')
             if step.tar_payload == 'unpack' and (step.adapter != 'local'
                                                 or '://' in step.source or '://' in step.destination):
                 raise ValueError('tar_payload=unpack requires a local source and destination')
