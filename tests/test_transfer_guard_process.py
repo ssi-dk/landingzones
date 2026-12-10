@@ -27,7 +27,7 @@ with store.locked('route'), store.queues(['/queue']):
     adapter = object.__new__(RemoteRsyncAdapter)
     adapter.target = urlsplit('sftp://test@fixture.invalid:22/queue')
     adapter.root = '/queue'
-    adapter.step = SimpleNamespace(publication_group='fixture')
+    adapter.step = SimpleNamespace(publication_group='fixture', tar_payload='')
     adapter.pinned_ssh_command = lambda: ['ssh', '-F', '/dev/null', '-o', 'ProxyCommand=' + proxy,
                                          '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15']
     adapter.execution_lock = store.execution_lock

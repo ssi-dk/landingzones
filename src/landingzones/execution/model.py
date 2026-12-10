@@ -10,6 +10,8 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from .package import READY_MARKER, is_metadata
+
 
 @dataclass(frozen=True)
 class Step:
@@ -31,6 +33,14 @@ class Step:
     publication_group: str = ''
     publication_directory_mode: str = ''
     archive_handoff_label: bool = False
+    readiness_marker: str = ''
+    tar_payload: str = ''
+
+    @property
+    def required_marker(self):
+        if self.readiness_policy == 'marker_file':
+            return self.readiness_marker
+        return READY_MARKER if self.readiness_policy == 'producer_marker' else None
 
     @property
     def rsync_source_pull(self):
@@ -64,6 +74,10 @@ class Step:
             del value['publication_directory_mode']
         if not self.archive_handoff_label:
             del value['archive_handoff_label']
+        if not self.readiness_marker:
+            del value['readiness_marker']
+        if not self.tar_payload:
+            del value['tar_payload']
         return value
 
 
@@ -244,8 +258,23 @@ def load_steps(settings, *, validate_credentials=True):
                     raise ValueError('publication_directory_mode must be 0770, 0775, 2770 or 2775')
                 if not step.publication_group and (step.adapter not in ('local', 'rsync') or '://' in step.destination):
                     raise ValueError('publication_directory_mode without a publication group requires a local destination')
-            if step.readiness_policy not in ('producer_marker', 'managed_ready'):
+            if step.readiness_policy not in ('producer_marker', 'managed_ready', 'marker_file'):
                 raise ValueError('Unsupported readiness policy; archive routes must remain legacy')
+            marker = step.readiness_marker
+            if step.readiness_policy == 'marker_file':
+                if (not re.fullmatch(r'[^/\\\x00-\x1f\x7f]+', marker) or marker != marker.strip()
+                        or len(marker.encode('utf-8')) > 255 or marker in ('.', '..')
+                        or (marker != READY_MARKER and is_metadata(marker))):
+                    raise ValueError('readiness_marker must be one non-reserved filename at the root of the run folder')
+            elif marker:
+                raise ValueError('readiness_marker requires readiness_policy=marker_file')
+            if step.tar_payload not in ('', 'pack', 'unpack'):
+                raise ValueError('tar_payload must be pack or unpack')
+            if step.tar_payload == 'pack' and not step.rsync_destination_push:
+                raise ValueError('tar_payload=pack requires a local-to-remote rsync transfer')
+            if step.tar_payload == 'unpack' and (step.adapter != 'local'
+                                                or '://' in step.source or '://' in step.destination):
+                raise ValueError('tar_payload=unpack requires a local source and destination')
             if step.publication_group and (step.adapter not in ('local', 'rsync', 'sftp') or step.destination.startswith('ssh://')
                                           or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}', step.publication_group)):
                 raise ValueError('publication_group requires a valid group for a local or SFTP destination')

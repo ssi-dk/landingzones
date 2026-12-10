@@ -11,13 +11,15 @@ import shutil
 import socket
 import stat
 import subprocess
+import tarfile
 
 import pytest
 import yaml
 
-from landingzones.execution.engine import Executor
+from landingzones.execution.engine import Executor, _matches_receipt
 from landingzones.execution.adapters import LocalAdapter
 from landingzones.execution import adapters, source as source_module
+from landingzones.execution.payload_archive import ARCHIVE
 from landingzones.execution import route_heartbeat, ssh_filesystem
 from landingzones.execution.package import ARCHIVED_LABEL, HOLD_MARKER, LABEL, admit
 from landingzones.execution.storage import TransferBusy
@@ -457,6 +459,76 @@ def test_readiness_is_not_created_by_relabelling(setup):
     assert not (root / 'a/run-123').exists()
 
 
+@pytest.mark.parametrize('operation', ['copy', 'move'])
+def test_named_marker_controls_discovery_and_explicit_pickup(setup, operation):
+    root, payload, rows, write, config, request = setup
+    filename = 'transfer complete.txt'
+    marker = payload / filename
+    rows[0].update(readiness_policy='marker_file', readiness_marker=filename, operation=operation)
+    write()
+    executor = Executor(config)
+
+    # The producer's folder and its partial data are visible during a long copy.
+    # The legacy .ready file and a similarly named nested file do not admit it.
+    (payload / 'empty-directory' / filename).touch()
+    for contents in ('first part', 'first part and the rest'):
+        (payload / 'data.txt').write_text(contents)
+        discovered = executor.discover('a')
+        assert discovered['results'] == [] and discovered['scan']['folders'] == 0
+        assert not (root / 'a' / payload.name).exists()
+    with pytest.raises(ValueError, match=filename):
+        executor.submit(request)
+    marker.mkdir()
+    assert executor.discover('a')['results'] == []
+    marker.rmdir()
+    marker.symlink_to(payload / 'data.txt')
+    assert executor.discover('a')['results'] == []
+    marker.unlink()
+
+    marker.write_text('producer finished')
+    (payload / HOLD_MARKER).touch()
+    assert executor.discover('a')['results'][0]['reason'] == HOLD_MARKER
+    (payload / HOLD_MARKER).unlink()
+    discovered = executor.discover('a')
+    assert discovered['scan']['ready'] == 1
+    state, = discovered['results']
+    assert state['status'] == 'completed' and step(state)['definition']['readiness_marker'] == filename
+    delivered = root / 'a' / payload.name
+    assert (delivered / filename).read_text() == 'producer finished'
+    assert (delivered / 'data.txt').read_text() == 'first part and the rest'
+    assert payload.exists() == (operation == 'copy')
+
+
+def test_named_marker_is_rechecked_before_discovery_admits(setup, monkeypatch):
+    _, payload, rows, write, config, _ = setup
+    marker = payload / 'complete.flag'
+    marker.touch()
+    rows[0].update(readiness_policy='marker_file', readiness_marker=marker.name)
+    write()
+    executor = Executor(config)
+    discover = executor._discover
+
+    def remove_marker(*args):
+        marker.unlink()
+        return discover(*args)
+
+    monkeypatch.setattr(executor, '_discover', remove_marker)
+    assert executor.discover('a')['results'] == []
+    assert payload.is_dir()
+
+
+@pytest.mark.parametrize('policy, filename', [
+    ('marker_file', ''), ('marker_file', '../complete'), ('marker_file', 'nested/complete'),
+    ('marker_file', HOLD_MARKER), ('managed_ready', 'complete.flag'),
+])
+def test_invalid_named_marker_configuration_is_rejected(setup, policy, filename):
+    _, _, rows, write, config, request = setup
+    rows[0].update(readiness_policy=policy, readiness_marker=filename)
+    write()
+    with pytest.raises(ValueError, match='readiness_marker'):
+        Executor(config).preflight(request)
+
+
 def test_destination_conflict_is_parked_before_cleanup(setup):
     root, payload, rows, write, config, request = setup
     rows[0]['operation'] = 'move'
@@ -667,16 +739,25 @@ def test_route_heartbeat_uses_remote_transport(setup, filesystem_sftp, monkeypat
     assert not list(payload.parent.iterdir()) and not list((root / 'a').iterdir())
 
 
-def test_configured_remote_pull_and_cleanup_use_local_handoff(setup, filesystem_sftp):
+@pytest.mark.parametrize('readiness_marker', ['', 'complete.flag'])
+def test_configured_remote_pull_and_cleanup_use_local_handoff(setup, filesystem_sftp, readiness_marker):
     root, payload, rows, write, config, request = setup
     rows[0].update(source='sftp://producer@example.invalid' + str(payload.parent), operation='move')
     rows[0]['credential_ref'] = 'test'
+    if readiness_marker:
+        rows[0].update(readiness_policy='marker_file', readiness_marker=readiness_marker)
     write()
     credentials(config)
-    state = Executor(config).discover('a')['results'][0]
+    executor = Executor(config)
+    if readiness_marker:
+        assert executor.discover('a')['scan']['folders'] == 0
+        (payload / readiness_marker).touch()
+    state = executor.discover('a')['results'][0]
     assert state['status'] == 'completed'
     assert not payload.exists()
     assert (root / 'a/run-123/data.txt').read_text() == 'accepted data'
+    if readiness_marker:
+        assert (root / 'a/run-123' / readiness_marker).is_file()
 
 
 def configure_rsync_pull(setup, source_root=None):
@@ -790,8 +871,12 @@ def local_rsync_shell(root, monkeypatch):
     local_ssh_shell(root, monkeypatch)
 
 
-def test_real_rsync_pull_over_local_shell_fixture(setup, filesystem_sftp, monkeypatch):
-    root, payload, executor, request = configure_rsync_pull(setup, setup[0] / 'input [ab]')
+@pytest.mark.parametrize('readiness_marker', ['', 'producer complete.txt'])
+def test_real_rsync_pull_over_local_shell_fixture(setup, filesystem_sftp, monkeypatch, readiness_marker):
+    root, _, rows, _, _, _ = setup
+    if readiness_marker:
+        rows[0].update(readiness_policy='marker_file', readiness_marker=readiness_marker)
+    root, payload, executor, request = configure_rsync_pull(setup, root / 'input [ab]')
     # A generator using an unescaped source glob would read this other queue.
     shadow = root / 'input a' / payload.name
     shadow.mkdir(parents=True)
@@ -803,6 +888,9 @@ def test_real_rsync_pull_over_local_shell_fixture(setup, filesystem_sftp, monkey
     (payload / '.dotfile').write_bytes(b'hidden')
     (payload / '.landing_zones').mkdir()
     (payload / '.landing_zones/metadata').touch()
+    if readiness_marker:
+        assert executor.discover('a')['scan']['folders'] == 0
+        (payload / readiness_marker).touch()
     state = executor.submit(request)
     assert state['status'] == 'completed', step(state)['attempts']
     published = root / 'a' / payload.name
@@ -810,6 +898,8 @@ def test_real_rsync_pull_over_local_shell_fixture(setup, filesystem_sftp, monkey
     assert (published / '.dotfile').read_bytes() == b'hidden'
     assert (published / 'empty-directory').is_dir()
     assert not (published / '.ready').exists() and not (published / '.landing_zones').exists()
+    if readiness_marker:
+        assert (published / readiness_marker).is_file()
     assert not payload.exists() and not (root / 'state/source-cache').exists()
 
 
@@ -1142,6 +1232,127 @@ def test_archive_transport_is_not_silently_excluded_as_metadata(setup):
     write()
     with pytest.raises(ValueError, match='Legacy archive'):
         Executor(config).submit(request)
+
+
+@pytest.mark.parametrize('marker,verification', [('Copy_complete.txt', 'size'), ('', 'checksum')])
+@pytest.mark.parametrize('operation', ['copy', 'move'])
+def test_native_tar_handoff_keeps_marker_separate_until_final_delivery(setup, monkeypatch, marker, verification, operation):
+    root, payload, rows, write, config, _ = setup
+    gid = (root / 'a').stat().st_gid
+    rows[0].update(destination='sftp://receiver@example.invalid' + str(root / 'a'),
+                   adapter='rsync', operation=operation, credential_ref='test', verification=verification,
+                   readiness_policy='marker_file' if marker else 'managed_ready', readiness_marker=marker,
+                   tar_payload='pack')
+    local_ssh_shell(root, monkeypatch)
+
+    def copy_tar_payload(self, source, destination, scratch, accepted, execution_lock):
+        target = Path(destination.split(':', 1)[1])
+        for filename in accepted:
+            shutil.copyfile(Path(source) / filename, target / filename)
+
+    monkeypatch.setattr(adapters.RemoteRsyncAdapter, 'copy_manifest', copy_tar_payload)
+    write()
+    credentials(config)
+    executor = Executor(config)
+    handoff = root / 'a' / payload.name
+    (payload / 'empty-directory' / 'nested.txt').write_text('nested')
+
+    if marker:
+        assert executor.discover('a')['scan']['folders'] == 0
+        assert not handoff.exists() and not (executor.store.root / 'source-cache').exists()
+        (payload / marker).write_text('producer finished')
+    if operation == 'move':
+        promote = adapters.RemoteRsyncAdapter.promote
+
+        def lose_acknowledgement(transport, relative, run_name):
+            promote(transport, relative, run_name)
+            raise OSError('publication acknowledgement lost')
+
+        with monkeypatch.context() as patch:
+            patch.setattr(adapters.RemoteRsyncAdapter, 'promote', lose_acknowledgement)
+            interrupted, = executor.discover('a')['results']
+        assert interrupted['status'] == 'blocked' and handoff.is_dir() and payload.is_dir()
+        sent = executor.resume(interrupted['request_id'])
+    else:
+        sent, = executor.discover('a')['results']
+        assert (payload / 'data.txt').read_text() == 'accepted data'
+        rows[0]['operation'] = 'move'
+        write()
+        repeated, = Executor(config).discover('a')['results']
+        assert repeated['request_id'] == sent['request_id']
+        assert (payload / 'data.txt').read_text() == 'accepted data'
+    assert sent['status'] == 'completed'
+    assert payload.exists() == (operation == 'copy')
+    assert {path.name for path in handoff.iterdir()} == {ARCHIVE, LABEL, *([marker] if marker else [])}
+    with tarfile.open(handoff / ARCHIVE, 'r:') as archive:
+        assert set(archive.getnames()) == {'data.txt', 'empty.txt', 'empty-directory', 'empty-directory/nested.txt'}
+    envelope = json.loads((handoff / LABEL).read_text())
+    assert envelope['tar_payload']['marker'] == (marker or None)
+    if marker:
+        assert (handoff / marker).read_text() == 'producer finished'
+
+    rows[0].update(identifiers='deliver', flow_group='deliver', source=str(root / 'a'), destination=str(root / 'b'),
+                   adapter='local', operation='move', credential_ref='', readiness_policy='managed_ready',
+                   readiness_marker='', tar_payload='unpack', archive_handoff_label='TRUE')
+    write()
+    real_promote = LocalAdapter.promote
+    promotions = []
+
+    def check_staged(transport, relative, run_name):
+        private_run = (transport.root / relative).resolve()
+        assert not (transport.root / run_name).exists()
+        assert not (private_run / ARCHIVE).exists()
+        assert (private_run / 'data.txt').read_text() == 'accepted data'
+        promotions.append(relative)
+        if marker and len(promotions) == 1:
+            raise OSError('interrupted before promotion')
+        return real_promote(transport, relative, run_name)
+
+    monkeypatch.setattr(LocalAdapter, 'promote', check_staged)
+    receiver = Executor(config)
+    delivered, = receiver.discover('deliver')['results']
+    if marker:
+        assert delivered['status'] == 'blocked' and not handoff.exists()
+        delivered = receiver.resume(delivered['request_id'])
+        assert len(promotions) == 2 and promotions[0] == promotions[1]
+    assert delivered['status'] == 'completed' and delivered['run_id'] == sent['run_id']
+    final = root / 'b' / payload.name
+    assert not handoff.exists() and not (final / ARCHIVE).exists()
+    assert (final / 'data.txt').read_text() == 'accepted data'
+    assert (final / 'empty-directory' / 'nested.txt').read_text() == 'nested'
+    assert (final / 'empty.txt').stat().st_size == 0
+    if marker:
+        assert (final / marker).read_text() == 'producer finished'
+    label = json.loads((final / ARCHIVED_LABEL).read_text())
+    assert label['manifest'] == envelope['tar_payload']['manifest']
+    assert 'tar_payload' not in label
+    assert all(path.stat().st_gid == gid for path in final.rglob('*'))
+
+
+def test_completed_grouped_copy_receipt_matches_the_new_remote_move(setup):
+    root, _, rows, write, config, request = setup
+    group = grp.getgrgid((root / 'a').stat().st_gid).gr_name
+    rows[0].update(destination='sftp://receiver@example.invalid' + str(root / 'a'),
+                   adapter='rsync', operation='copy', credential_ref='test',
+                   publication_group=group, publication_directory_mode='2775')
+    write()
+    credentials(config)
+    copy = Executor(config).preflight(request)
+    rows[0]['operation'] = 'move'
+    write()
+    move = Executor(config).preflight(request)
+    receipt = {'receipt_key': copy['receipt_key'], 'manifest': copy['manifest']}
+    assert _matches_receipt(dict(receipt, status='completed'), move)
+    assert not _matches_receipt(dict(receipt, status='blocked'), move)
+
+
+def test_unpack_route_delivers_existing_plain_handoff(setup):
+    root, payload, rows, write, config, request = setup
+    rows[0].update(tar_payload='unpack', operation='move')
+    write()
+    assert Executor(config).submit(request)['status'] == 'completed'
+    assert not payload.exists()
+    assert (root / 'a' / payload.name / 'data.txt').read_text() == 'accepted data'
 
 
 @pytest.mark.parametrize('raw', ['{unknown format', 'null'])

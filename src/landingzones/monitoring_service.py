@@ -9,18 +9,18 @@ from ipaddress import ip_address
 import logging
 import math
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
 
 from landingzones.scheduler_status import read_scheduler_status
 from landingzones.monitoring import (
-    AWAITING_DOWNSTREAM, _is_source_rescan, _message_fields, _route_key, ingest_event_spool,
+    AWAITING_DOWNSTREAM, _is_source_rescan, _message_fields, _reported_status, _route_key, ingest_event_spool,
     query_route_definitions, query_route_heartbeats, query_run_detail, query_run_summaries, rescanned_attempts,
 )
 from landingzones.admin_auth import ADMIN_CHALLENGE, auth_matches, read_credential
 from landingzones.operator_dashboard import NOTIFICATION_SCRIPT, admin_controls, apply_action, matching_notifications
 from landingzones.operator_state import OperatorState
-from landingzones.route_map import recent_completions, route_map
+from landingzones.route_map import detail_journey, route_map
 from landingzones.route_map_style import MAP_CSS
 from landingzones.transfer_definitions import normalize_tags
 
@@ -109,7 +109,8 @@ header { background:#163b39; color:#f3faf5; }
 .topbar,main { max-width:1480px; margin:auto; padding:0 clamp(14px,3.3vw,58px); }
 .topbar { min-height:50px; display:flex; align-items:center; justify-content:space-between; gap:1rem; }
 .brand { color:inherit; font-weight:740; text-decoration:none; letter-spacing:.015em; }
-.topbar nav { display:flex; gap:1.1rem; } .topbar nav a { color:#e9f5ee; font-size:.87rem; }
+.topbar nav { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:.3rem 1.1rem; }
+.topbar nav a { color:#e9f5ee; font-size:.87rem; white-space:nowrap; }
 #operator label { display:grid; gap:.25rem; } #operator output { color:var(--teal); }
 #operator [hidden] { display:none; }
 main { padding-bottom:3rem; }
@@ -118,8 +119,9 @@ h1,h2,h3,p { margin:0; } h1 { font-size:clamp(1.7rem,3vw,2.65rem); letter-spacin
 h2 { font-size:1.3rem; letter-spacing:-.025em; margin:1.65rem 0 .7rem; } h3 { font-size:1rem; overflow-wrap:anywhere; }
 .stamp,.observation,.muted,small { color:var(--sub); } .stamp { font-size:.8rem; text-align:right; }
 .observation,small { display:block; font-size:.8rem; }
-.metrics { display:grid; grid-template-columns:repeat(3,1fr); border:1px solid var(--line); border-radius:9px; background:var(--panel); }
-.metric { padding:.9rem 1.3rem; } .metric+.metric { border-left:1px solid var(--line); }
+.metrics { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:1px; border:1px solid var(--line);
+ border-radius:9px; overflow:hidden; background:var(--line); margin:1rem 0; }
+.metric { padding:.75rem 1.1rem; background:var(--panel); }
 .metric span,.eyelabel { color:var(--sub); font-size:.78rem; font-weight:600; }
 .metric strong { font-variant-numeric:tabular-nums; display:block; font-size:1.7rem; letter-spacing:-.04em; }
 .toolbar { display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; margin:1rem 0; }
@@ -140,21 +142,27 @@ progress { width:100%; height:.44rem; display:block; accent-color:var(--teal); m
 th,td { border-bottom:1px solid var(--line); padding:.55rem .65rem; vertical-align:top; text-align:left; }
 th { font-weight:650; background:#eef3f0; white-space:nowrap; } .nowrap { white-space:nowrap; font-variant-numeric:tabular-nums; }
 td { overflow-wrap:anywhere; } td progress { min-width:5rem; }
+.transfer-paths th:nth-child(2),.transfer-paths th:nth-child(3) { width:34%; }
+.transfer-paths code { overflow-wrap:anywhere; }
+.transfer-paths tr:target { background:#e9f4ed; }
 .progress-complete {color:var(--teal);} .progress-active {color:var(--amber);} .progress-failed {color:var(--red);}
 .trace { margin:.65rem 0; font-size:.84rem; } .alerts { padding:0; margin:0; list-style:none; }
 .alerts li { background:#fff; border-left:3px solid #b07938; border-bottom:1px solid var(--line); padding:.55rem .85rem; }
 @media(max-width:900px) { .run {grid-template-columns:2fr 1.6fr 1fr;} .run .timing,.run .seen {align-self:start;} }
 @media(max-width:600px) { .run {grid-template-columns:1fr 1fr;gap:.65rem;} .run .identity {grid-column:1/-1;}
- .metric {padding:.65rem;} .metric strong {font-size:1.25rem;} .page-heading {align-items:start;flex-direction:column;} .stamp{text-align:left;}
- .topbar nav {gap:.55rem;} .topbar nav a {font-size:.75rem;} }
+ .metrics {grid-template-columns:repeat(2,minmax(0,1fr));} .metric {padding:.65rem;}
+ .metric strong {font-size:1.25rem;} .page-heading {align-items:start;flex-direction:column;} .stamp{text-align:left;}
+ .topbar {align-items:start; padding-block:.55rem;} .brand {white-space:nowrap;}
+ .topbar nav {gap:.25rem .55rem;} .topbar nav a {font-size:.75rem;} }
 """
 
 
 def _page(title, content, queried_at_utc=None, discovery=False, admin=False, admin_available=False):
     stamp = escape(queried_at_utc or _queried_at_utc())
     overview = title == "Landing Zones Transfer Runs"
-    nav = ('<nav aria-label="Run views"><a href="#routes">Map</a><a href="#current">Current runs</a>'
-           '<a href="#attention">Needs attention</a><a href="#history">History</a></nav>'
+    nav = ('<nav aria-label="Run views"><a href="#routes">Map</a><a href="#current">Active transfers</a>'
+           '<a href="#recent">Recently completed</a><a href="#attention">Needs attention</a>'
+           '<a href="#history">History</a></nav>'
            if overview else '<nav><a href="/">All runs</a></nav>')
     if overview and discovery:
         nav = nav.replace('<a href="#history">', '<a href="#discovery">Route discovery</a><a href="#history">')
@@ -180,6 +188,8 @@ def _progress_text(run):
         return "route complete · " + state
     if state in ("completed", "route completed"):
         return state
+    if state in ("paused", "cancelled"):
+        return state.capitalize()
     phase = (
         run["latest_failure_phase"]
         if "failed" in state
@@ -212,14 +222,19 @@ def _format_bytes(number):
         number /= 1000
 
 
-def _payload_cell(progress):
+def _payload_cell(progress, *, compact=False):
     if not progress:
-        return "No byte measurements"
+        return "" if compact else "No byte measurements"
     done, total = progress["bytes_done"], progress["bytes_total"]
     label = "{} / {}".format(_format_bytes(done), _format_bytes(total))
-    if progress["files_total"] is not None:
-        count = progress["files_total"]
-        label += '<small class="muted observation">{:,} file{}</small>'.format(count, "" if count == 1 else "s")
+    count = progress["files_total"]
+    files = f'{count:,} file{"" if count == 1 else "s"}' if count is not None else ""
+    if compact:
+        byte_label = label if done is not None or total is not None else ""
+        summary = " · ".join(filter(None, (byte_label, files)))
+        return f'<small>{summary}</small>' if summary else ""
+    if files:
+        label += f'<small class="muted observation">{files}</small>'
     if done is not None and total:
         label += '<progress aria-label="Payload bytes transferred" value="{}" max="{}"></progress>'.format(done, total)
     return label
@@ -386,9 +401,11 @@ def _render_runs(
     local_system=None,
     map_hosts=(),
     heartbeats=(),
+    now=None,
+    route_groups=None,
 ):
     operator = operator or {'runtime': '', 'routes': {}, 'requests': {}, 'acknowledged': {}, 'watches': {}}
-    now = datetime.fromisoformat((queried_at_utc or _queried_at_utc()).replace("Z", "+00:00"))
+    now = now or datetime.fromisoformat((queried_at_utc or _queried_at_utc()).replace("Z", "+00:00"))
     all_runs = runs
     tags = {tag for run in runs for tag in run["tags"]}
     notifications = matching_notifications(runs, operator['watches'])
@@ -400,15 +417,20 @@ def _render_runs(
         runs = [run for run in runs if any(search in (str(value or '').casefold()) for value in
                 [run['directory'], run['run_name'], run['system'], run['runtime_id'], run['transfer_identifier'],
                  *(item[key] for item in run['activity'] for key in ('transfer_identifier', 'system'))])]
-    visible_ids = {run['run_id'] for run in runs}
-    diagram = route_map(definitions, all_runs, visible_ids, scheduler, operator, local_runtime_ids,
-                        local_system, map_hosts, admin, _format_bytes, _format_age)
     hidden_runs = [run for run in runs if not (run["directory"] or run["run_name"])]
     visible_runs = runs if show_without_directory else [
         run for run in runs if run["directory"] or run["run_name"]
     ]
+    transfer_runs = [run for run in runs if show_without_directory or run['run_id']
+                     or run['directory'] or run['run_name']]
+    overview = route_map(definitions, all_runs, transfer_runs, scheduler, operator, local_runtime_ids,
+                         local_system, map_hosts, admin, lambda rows: _activity_table(rows, include_package=False),
+                         _payload_cell, now, route_groups or {})
     hidden_errors = [run for run in hidden_runs if "failed" in run["state"]]
-    active = []
+    current_by_run = [[item for item in run['activity']
+                       if item['ended_at_utc'] is None and item['observation'] != 'stale'] for run in transfer_runs]
+    active = [item for attempts in current_by_run for item in attempts]
+    active_count = sum(bool(attempts) for attempts in current_by_run)
     stale = []
     failed = []
     issues = {}
@@ -449,8 +471,6 @@ def _render_runs(
                     issues[issue] = f"{run_name} · stale {item['phase']}"
                     if issue not in operator['acknowledged']:
                         stale.append((run_name, item))
-                else:
-                    active.append((run_name, item))
         history_warning = 'Warning · Changed source rescanned' if run.get('source_rescan_warning') else ''
         if "failed" in run["state"] and run.get('issue_id'):
             issues[run['issue_id']] = f"{run['run_name'] or run['directory']} · {run['transfer_identifier']}"
@@ -538,15 +558,26 @@ def _render_runs(
     else:
         visibility = "Showing runs with a package name or directory."
     controls = '<p class="muted">{0}</p>'.format(visibility)
-    measured = [a['progress']['rate_bytes_per_second'] for _, a in active if
+    measured = [a['progress']['rate_bytes_per_second'] for a in active if
                 a['phase'] == 'transfer' and a['measurement'] == 'recent' and
                 (a.get('progress') or {}).get('rate_bytes_per_second') is not None]
     speed = _format_bytes(sum(measured)) + '/s' if measured else '—'
-    metrics = (f'<div class="metrics"><div class="metric"><span>Current attempts</span><strong>{len(active)}</strong></div>'
-               f'<div class="metric"><span>Failed runs / stale attempts</span><strong>{len(failed)} / {len(stale)}</strong></div>'
-               f'<div class="metric" title="Sum of recent measured payload rates across {len(measured)} attempts">'
-               f'<span>Measured payload rate</span><strong>{speed}</strong></div></div>')
-    current = ''.join(_run_card(name, item, now) for name, item in active)
+    since = now - timedelta(hours=48)
+    successes = sum(
+        1 for run, attempts in zip(transfer_runs, current_by_run)
+        if run['run_id'] and run['state'] == 'completed' and not attempts and run['completed_at_utc']
+        and since <= datetime.fromisoformat(run['completed_at_utc']) <= now
+    )
+    failures = sum(run.get('failures_last_48h', 0) for run in runs)
+    metrics = ('<section class="metrics" aria-label="Transfer dashboard">'
+               '<div class="metric" title="Successfully completed runs in this view">'
+               f'<span>Successes · last 48 hours</span><strong>{successes}</strong></div>'
+               f'<div class="metric" title="Sum of recent payload rates across {len(measured)} attempts">'
+               f'<span>Current transfer rate</span><strong>{speed}</strong></div>'
+               '<div class="metric" title="Distinct failed attempts and transfer checks in this view">'
+               f'<span>Failures · last 48 hours</span><strong>{failures}</strong></div>'
+               '<div class="metric" title="Runs with at least one current attempt">'
+               f'<span>Active transfers</span><strong>{active_count}</strong></div></section>')
     attention = ''.join(_run_card(name, item, now) for name, item in stale)
     if failed:
         attention += '<ul class="alerts">' + ''.join(
@@ -565,10 +596,8 @@ def _render_runs(
                    + '</section>' + NOTIFICATION_SCRIPT)
     administration = admin_controls(routes, all_runs, issues, operator, local_system) if admin else ''
     return _page(
-        "Landing Zones Transfer Runs", _search_form(query_string, tags, admin) + diagram +
-        recent_completions(runs, now) + _heartbeat_section(heartbeats) + administration + metrics + notices +
-        '<section id="current"><h2>Current runs</h2><div class="run-list">' +
-        (current or '<p class="empty">No current attempts reported.</p>') + '</div></section>' +
+        "Landing Zones Transfer Runs", metrics + _search_form(query_string, tags, admin) + overview +
+        _heartbeat_section(heartbeats) + administration + notices +
         '<section id="attention"><h2>Needs attention</h2><div class="run-list">' +
         (attention or '<p class="empty">No failed runs or stale attempts in this view.</p>') + '</div></section>' +
         _scheduler_section(scheduler) + '<section id="history"><h2>Run history</h2>' + controls +
@@ -577,34 +606,112 @@ def _render_runs(
 
 
 
-def _render_detail(detail, queried_at_utc=None):
+def _transfer_path_cell(path):
+    endpoint = ''
+    if path and '://' in path:
+        try:
+            address = urlsplit(path)
+        except ValueError:
+            address = None
+        if address and address.netloc:
+            account, separator, host = address.netloc.rpartition('@')
+            endpoint = account.split(':', 1)[0] + separator + host
+            path = address.path or '/'
+    return f'<code>{escape(path or "—")}</code>' + (f'<small>{escape(endpoint)}</small>' if endpoint else '')
+
+
+def _detail_event_status(event, fields, resolved):
+    if _is_source_rescan(event, fields):
+        return 'warning'
+    if event['status'] == 'failed' and (*_route_key(event), event['attempt_id']) in resolved:
+        return 'warning (originally failed)'
+    return _reported_status(event, fields)
+
+
+def _detail_event_diagnostic(event, fields):
+    diagnostic = event['reason_code'] or ''
+    if event['exit_code'] is not None:
+        diagnostic = f"{diagnostic} exit={event['exit_code']}".strip()
+    message = fields.get('detail', event['message'])
+    if isinstance(message, str) and message:
+        diagnostic = f'{diagnostic} {message}'.strip()
+    return diagnostic
+
+
+def _observed_hops(timeline, attempts, resolved):
+    paths = {}
+    latest = None
+    for event in timeline:
+        source, destination = event['source_path'], event['destination_path']
+        if not (source or destination):
+            continue
+        # Generated scripts record full paths. Native events record queue roots and a payload name.
+        if not event['directory'] and event['run_name']:
+            folder = '/' + event['run_name']
+            source = source.rstrip('/') + folder if source else None
+            destination = destination.rstrip('/') + folder if destination else None
+        paths[(*_route_key(event), source, destination)] = event
+        latest = event
+    observations = {(*_route_key(item), item['attempt_id'], item['phase']): item['observation']
+                    for item in attempts if item['is_current']}
+    hops = []
+    for index, ((_, _, _, source, destination), event) in enumerate(paths.items(), 1):
+        fields = _message_fields(event)
+        status = _detail_event_status(event, fields, resolved)
+        observation = observations.get((*_route_key(event), event['attempt_id'], event['phase']))
+        state, label = status.split(' ', 1)[0], status.capitalize()
+        if status == 'started':
+            state, label = ('stale', 'Stale observation') if observation == 'stale' else ('active', 'In progress')
+            if observation not in ('stale', 'recent', 'last reported'):
+                state, label = 'observed', 'Last reported'
+        hops.append(dict(event=event, row_id=f'transfer-hop-{index}', source=source, destination=destination,
+                         status=status, state=state, label=label, latest=event is latest,
+                         diagnostic=_detail_event_diagnostic(event, fields)))
+    return hops
+
+
+def _transfer_paths(hops):
+    heading = '<h2>Transfer paths</h2>'
+    if not hops:
+        return heading + '<p class="empty">No paths were recorded for this run.</p>'
+    rows = []
+    for hop in hops:
+        event, status, diagnostic = hop['event'], hop['status'], hop['diagnostic']
+        phase = 'publication' if event['phase'] == 'promotion' else event['phase']
+        status_class = _progress_class('in progress' if status == 'started' else status)
+        if status.startswith('warning'):
+            status_class = 'progress-active'
+        rows.append(
+            f'<tr id="{hop["row_id"]}"><td>{escape(event["transfer_identifier"])}'
+            f'<small>{escape(event["system"])}</small></td>'
+            f'<td>{_transfer_path_cell(hop["source"])}</td><td>{_transfer_path_cell(hop["destination"])}</td>'
+            f'<td><strong class="{status_class}">{escape(status.capitalize())}</strong>'
+            f'<small>{escape(phase.capitalize())}</small>'
+            + (f'<small>{escape(diagnostic)}</small>' if diagnostic else '') + '</td></tr>'
+        )
+    return (heading + '<div class="table-scroll"><table class="transfer-paths"><thead>'
+            '<tr><th>Hop</th><th>From path</th><th>To path</th><th>Last status</th></tr></thead>'
+            '<tbody>' + ''.join(rows) + '</tbody></table></div>')
+
+
+def _render_detail(detail, queried_at_utc=None, hosts=()):
     rows = []
     resolved = rescanned_attempts(detail['timeline'])
+    hops = _observed_hops(detail['timeline'], detail['attempts'], resolved)
     for event in detail["timeline"]:
         fields = _message_fields(event)
         if event["status"] == "started" and (fields.get("heartbeat") is True
                 or isinstance(fields.get("progress"), dict) and fields["progress"].get("bytes_done") is not None):
             continue
-        diagnostic = event["reason_code"] or ""
-        if event["exit_code"] is not None:
-            diagnostic = "{0} exit={1}".format(diagnostic, event["exit_code"]).strip()
-        message = fields.get("detail", event["message"])
-        if isinstance(message, str) and message:
-            diagnostic = "{0} {1}".format(diagnostic, message).strip()
-        status = event['status']
-        if _is_source_rescan(event, fields):
-            status = 'warning'
-        elif status == 'failed' and (*_route_key(event), event['attempt_id']) in resolved:
-            status = 'warning (originally failed)'
         rows.append(
             "<tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td>"
             "<td>{4}</td><td>{5}</td></tr>".format(
                 escape(event["event_time_utc"]),
                 escape(event["transfer_identifier"]),
-                escape(status),
+                escape(_detail_event_status(event, fields, resolved)),
                 escape(event["phase"]),
                 escape(event["attempt_id"] or ""),
-                escape(diagnostic),
+                escape(_detail_event_diagnostic(event, fields)),
             )
         )
     table = (
@@ -614,7 +721,8 @@ def _render_detail(detail, queried_at_utc=None):
     ).format("".join(rows))
     return _page(
         "Transfer Run {0}".format(detail["run_id"]),
-        '<p><a href="/">All runs</a></p><h2>Phase attempts</h2>' +
+        '<p><a href="/">All runs</a></p>' + detail_journey(hops, hosts) + _transfer_paths(hops) +
+        '<h2>Phase attempts</h2>' +
         _activity_table([(None, item) for item in reversed(detail["attempts"])], False) +
         '<h2>Lifecycle events</h2><div class="table-scroll">' + table + '</div>',
         queried_at_utc=queried_at_utc,
@@ -625,12 +733,13 @@ class MonitoringApplication:
     """Request boundary that queries current database state for every call."""
 
     def __init__(self, database_url, scheduler_state_dir=None, scheduler_runtime_ids=(), admin_token_file=None,
-                 execution_system=None, map_hosts=(), admin_password_file=None):
+                 execution_system=None, map_hosts=(), admin_password_file=None, route_groups=None):
         self.database_url = database_url
         self.scheduler_state_dir = scheduler_state_dir
         self.scheduler_runtime_ids = scheduler_runtime_ids
         self.execution_system = execution_system
         self.map_hosts = map_hosts
+        self.route_groups = route_groups
         self.operator = OperatorState(scheduler_state_dir) if scheduler_state_dir is not None else None
         if admin_password_file and admin_token_file:
             raise ValueError('Configure a password verifier or a legacy administration token')
@@ -747,7 +856,7 @@ class MonitoringApplication:
             return (
                 200,
                 {"Content-Type": "text/html; charset=utf-8"},
-                _render_detail(detail, queried_at_utc=queried_at_utc),
+                _render_detail(detail, queried_at_utc=queried_at_utc, hosts=self.map_hosts),
             )
         if path == '/admin':
             denial = self._admin_denial(authorization, browser=True, local_transport=local_transport)
@@ -756,9 +865,12 @@ class MonitoringApplication:
                 return status, {'Content-Type': 'text/plain; charset=utf-8'} | extra_headers, message
         if path in ('/', '/admin'):
             admin = path == '/admin'
+            now = datetime.now(timezone.utc)
             runs = query_run_summaries(
                 self.database_url,
                 native_runtime_ids=self.scheduler_runtime_ids,
+                now=now,
+                include_dashboard=True,
                 **{key: values for key, values in filters.items() if key != 'tags'},
             )
             all_definitions = query_route_definitions(self.database_url)
@@ -783,6 +895,8 @@ class MonitoringApplication:
                     local_system=self.execution_system,
                     map_hosts=self.map_hosts,
                     heartbeats=query_route_heartbeats(self.database_url, **heartbeat_filters),
+                    now=now,
+                    route_groups=self.route_groups,
                 ),
             )
         return _json_response({"error": "Not found"}, status=404)
@@ -819,12 +933,13 @@ class SpoolIngestion:
 
 def serve_monitoring(database_url, host="127.0.0.1", port=8080,
                      spools=(), ingest_interval=60, scheduler_state_dir=None, scheduler_runtime_ids=(),
-                     admin_token_file=None, execution_system=None, map_hosts=(), admin_password_file=None):
+                     admin_token_file=None, execution_system=None, map_hosts=(), admin_password_file=None,
+                     route_groups=None):
     """Serve live monitoring pages until interrupted."""
     ingestor = SpoolIngestion(database_url, spools, ingest_interval)
     ingestor.poll(startup=True)
     application = MonitoringApplication(database_url, scheduler_state_dir, scheduler_runtime_ids,
-                                        admin_token_file, execution_system, map_hosts, admin_password_file)
+                                        admin_token_file, execution_system, map_hosts, admin_password_file, route_groups)
 
     class RequestHandler(BaseHTTPRequestHandler):
         def local_transport(self):

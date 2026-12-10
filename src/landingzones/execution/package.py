@@ -6,7 +6,8 @@ import uuid
 LABEL = '.landingzones-package.json'
 ARCHIVED_LABEL = '.landingzones-package.archived.json'
 HOLD_MARKER = '.landing-zones.dont-move'
-PACKAGE_FILES = ('.ready', LABEL, ARCHIVED_LABEL, HOLD_MARKER)
+READY_MARKER = '.ready'
+PACKAGE_FILES = (READY_MARKER, LABEL, ARCHIVED_LABEL, HOLD_MARKER)
 
 
 def is_metadata(path):
