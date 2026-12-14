@@ -397,7 +397,8 @@ def write_bundle_metadata(dist_root, runtime, source, packages):
         "capabilities": [
             "sftp", "ena", "local-publication-group", "durable-sftp-move", "size-only-transfers", "rsync-source-pull",
             "rsync-destination-push", "batched-rsync-publication", "concurrent-transfer-slots", "live-transfer-progress",
-            "route-discovery-status", "publication-directory-775", "route-heartbeats", "admin-password-auth",
+            "route-discovery-status", "route-outage-reporting", "copy-rate-history",
+            "publication-directory-775", "route-heartbeats", "admin-password-auth",
             "independent-discovery-locks", "publication-file-664", "rsync-ssh-filesystem", "route-readiness-marker",
             "tar-payload",
         ],

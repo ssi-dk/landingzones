@@ -9,6 +9,7 @@ import re
 from urllib.parse import quote, unquote, urlsplit
 
 from .monitoring import _route_key
+from .scheduler_status import route_history
 from .route_map_style import MAP_SCRIPT
 
 
@@ -168,6 +169,9 @@ def _route_entry(route, index, pair, nodes, column, state, report, arrivals, edi
               ('Source', route['source_path']), ('Destination', route['destination_path'])]
     if report:
         fields.extend([('Discovery', report['state_label']), ('Last scan (UTC)', report['last_scanned_at_utc']),
+                       ('Last successful check (UTC)', report.get('last_success_at_utc')),
+                       ('Last completed transfer (UTC)', report.get('last_transfer_at_utc')),
+                       ('Failing since (UTC)', report.get('failed_since_utc')),
                        ('Next scan (UTC)', report['next_due_at_utc'])])
     detail = (_fields(fields) + '<h4>Recent arrivals at destination <small>UTC</small></h4>'
               + _route_history(arrivals))
@@ -463,12 +467,17 @@ def route_map(definitions, all_runs, visible_runs, scheduler, controls, local_ru
         local = runtime in local_runtime_ids and (local_system is None or system == local_system)
         if admin and local:
             editable.add(key)
-        report = reports.get(identifier, {}) if local and scheduler and scheduler.get('runtime_id') == runtime else {}
+        report = {}
+        if local and scheduler and scheduler.get('runtime_id') == runtime:
+            report = reports.get(route['flow_group'] or identifier, {})
         fresh = report and scheduler['observation'] == 'recent'
         override = controls['routes'].get(route['flow_group'] or identifier) if local else None
-        scanning = fresh and not override and report['state'] == 'running' and key not in active
+        scanning = (fresh and not override and report['state'] == 'running'
+                    and not report.get('incident') and key not in active)
         state = 'Transfer in progress' if key in active else override.title() if override else (
             report['state_label'] if fresh else 'Configured')
+        if fresh and not override and report.get('incident'):
+            state = report['incident']['reason']
         if report and not fresh:
             report = dict(report, state_label='Last observation · ' + report['state_label'])
         pair = endpoints[key]
@@ -476,9 +485,10 @@ def route_map(definitions, all_runs, visible_runs, scheduler, controls, local_ru
         if scanning:
             scanning_steps.add(step)
             scans[step].append(f'<li class="map-transfer scanning"><strong>{escape(identifier)}</strong></li>')
-        elif fresh and report['state'] == 'failed':
+        elif fresh and not override and (report['state'] == 'failed' or report.get('incident')):
             scans[step].append(f'<li class="map-transfer scan-failed"><strong>{escape(identifier)}</strong>'
-                               '<small>Last scan failed</small></li>')
+                               f'<small>{escape(report.get("incident", {}).get("reason", "Last scan failed"))}</small>'
+                               f'<small>{escape(route_history(report, now))}</small></li>')
         entry = _route_entry(route, route_id, pair, nodes, step_indices[step], state, report,
                              latest(arrivals[pair[1]]), key in editable)
         entries.append((key not in active, not scanning, identifier, entry))

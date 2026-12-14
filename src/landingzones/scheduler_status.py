@@ -1,6 +1,7 @@
 """Read an optional atomic route-discovery snapshot from the configured local runtime."""
 from contextlib import ExitStack
 from datetime import datetime, timedelta
+import hashlib
 import json
 import os
 import stat
@@ -87,6 +88,9 @@ def _snapshot(report, runtimes, now):
         for field in ('last_scanned_at_utc', 'next_due_at_utc', 'started_at_utc'):
             _utc(record[field], nullable=True)
             row[field] = record[field]
+        for field in ('last_success_at_utc', 'failed_since_utc'):
+            _utc(record.get(field), nullable=True)
+            row[field] = record.get(field)
         reason = record.get('wait_reason')
         row['wait_reason'] = reason if reason in WAIT_REASONS else None
         row['state_label'] = WAIT_REASONS.get(row['wait_reason'], ROUTE_STATES[state])
@@ -105,6 +109,43 @@ def _snapshot(report, runtimes, now):
                 max_concurrent_discoveries=_positive(report.get('max_concurrent_discoveries'), nullable=True),
                 discovery_interval_seconds=_positive(report['discovery_interval_seconds']),
                 running_routes=active, routes=routes)
+
+
+def annotate_routes(status, activity, now):
+    """One open incident per route. Idle queues and ordinary long copies are healthy."""
+    for row in status['routes']:
+        name = row['transfer_identifier']
+        completed, observed = activity.get(name, (None, None))
+        row['last_transfer_at_utc'] = completed
+        row.pop('incident', None)
+        if status['observation'] != 'recent' or not status['enabled'] or row['state'] == 'held':
+            continue
+        since = row['failed_since_utc']
+        reason = 'Route check failed'
+        if not since and row['state'] == 'running' and row['started_at_utc']:
+            # A discovery worker may spend hours doing real transfers. Count
+            # silence only since its start or the last worker event, whichever is later.
+            since = row['started_at_utc']
+            if observed and _utc(observed) > _utc(since):
+                since = observed
+            reason = 'No worker response'
+        if since and now - _utc(since) > timedelta(hours=1):
+            identity = json.dumps([status['runtime_id'], name, since]).encode()
+            row['incident'] = dict(id='route-' + hashlib.sha256(identity).hexdigest(),
+                                   since_utc=since, reason=reason)
+
+
+def route_history(row, now):
+    def describe(stamp):
+        if not stamp:
+            return 'unknown'
+        when = _utc(stamp)
+        minutes = max(0, int((now - when).total_seconds() // 60))
+        hours, minutes = divmod(minutes, 60)
+        age = f'{hours}h {minutes}m' if hours else f'{minutes}m'
+        return f'{when:%Y-%m-%d %H:%M} UTC ({age} ago)'
+    return (f"Last successful check: {describe(row.get('last_success_at_utc'))} · "
+            f"Last completed transfer: {describe(row.get('last_transfer_at_utc'))}")
 
 
 def read_scheduler_status(state_dir, runtime_ids, now):

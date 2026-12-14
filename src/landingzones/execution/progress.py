@@ -25,6 +25,7 @@ class Progress:
     def __init__(self, state, emit, check=None):
         self.sample = self.totals(state)
         self.emit = emit
+        self.copy_seconds = None
         self.latest = 0
         self.previous = 0
         self.since = None
@@ -46,8 +47,17 @@ class Progress:
     def advance(self, size):
         self.observe(self.latest + size)
 
+    @contextmanager
+    def copying(self):
+        started = time.monotonic()
+        yield
+        self.copy_seconds = time.monotonic() - started
+
     def verified(self):
-        self.emit(dict(self.sample, bytes_done=self.sample['bytes_total']))
+        sample = dict(self.sample, bytes_done=self.sample['bytes_total'])
+        if self.copy_seconds is not None and self.copy_seconds > 0:
+            sample['copy_seconds'] = self.copy_seconds
+        self.emit(sample)
 
 
 @contextmanager

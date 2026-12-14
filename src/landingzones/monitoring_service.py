@@ -12,10 +12,11 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
 
-from landingzones.scheduler_status import read_scheduler_status
+from landingzones.scheduler_status import annotate_routes, read_scheduler_status, route_history
 from landingzones.monitoring import (
     AWAITING_DOWNSTREAM, _is_source_rescan, _message_fields, _reported_status, _route_key, ingest_event_spool,
-    query_route_definitions, query_route_heartbeats, query_run_detail, query_run_summaries, rescanned_attempts,
+    query_route_activity, query_route_definitions, query_route_heartbeats, query_run_detail, query_run_summaries,
+    rescanned_attempts,
 )
 from landingzones.admin_auth import ADMIN_CHALLENGE, auth_matches, read_credential
 from landingzones.operator_dashboard import NOTIFICATION_SCRIPT, admin_controls, apply_action, matching_notifications
@@ -222,6 +223,15 @@ def _format_bytes(number):
         number /= 1000
 
 
+def _copy_average(progress):
+    if not progress or 'average_bytes_per_second' not in progress:
+        return '—'
+    seconds = progress['copy_seconds']
+    duration = f'{seconds:.2f} s' if seconds >= 1 else f'{seconds * 1000:.2f} ms'
+    return (f'<span class="nowrap">{_format_bytes(progress["average_bytes_per_second"])}/s</span>'
+            f'<small class="muted observation">{duration} copying</small>')
+
+
 def _payload_cell(progress, *, compact=False):
     if not progress:
         return "" if compact else "No byte measurements"
@@ -271,12 +281,12 @@ def _activity_table(rows, include_package):
             '<small class="muted observation">{}</small></td></tr>'.format(
                 package, escape(item["transfer_identifier"]), escape(item["runtime_id"]),
                 phase, escape(item["status"]), _format_age(item["elapsed_seconds"]), payload,
-                _format_bytes(rate) + "/s" if rate is not None else "—",
+                _format_bytes(rate) + "/s" if rate is not None else _copy_average(sample),
                 _format_age(int(eta)) if eta is not None else "—", observation,
                 escape(item["last_event_time_utc"])))
     return ('<div class="table-scroll"><table><thead><tr>' + heading +
             '<th>Route</th><th>Phase</th><th>Elapsed</th><th>Payload bytes</th>'
-            '<th>Rate</th><th>Payload ETA</th><th>Last observation</th>'
+            '<th>Rate / copy average</th><th>Payload ETA</th><th>Last observation</th>'
             '</tr></thead><tbody>' + "".join(body) + '</tbody></table></div>')
 
 
@@ -357,13 +367,15 @@ def _scheduler_section(status):
     rows = []
     for route in status['routes']:
         fields = (route['transfer_identifier'], route['state_label'], route['last_scanned_at_utc'],
+                  route.get('last_success_at_utc'), route.get('last_transfer_at_utc'), route.get('failed_since_utc'),
                   route['next_due_at_utc'], route['started_at_utc'], route['worker_pid'])
         rows.append('<tr>' + ''.join(f'<td>{escape(str(value)) if value is not None else "—"}</td>'
                                      for value in fields) + '</tr>')
     if not rows:
-        rows.append('<tr><td colspan="6">No matching discovery routes.</td></tr>')
+        rows.append('<tr><td colspan="9">No matching discovery routes.</td></tr>')
     return (title + overview + '<div class="table-scroll"><table><thead><tr><th>Route</th>'
-            '<th>Reported state</th><th>Last scan finished</th><th>Next due</th><th>Scan started</th>'
+            '<th>Reported state</th><th>Last scan finished</th><th>Last successful check</th>'
+            '<th>Last completed transfer</th><th>Failing since</th><th>Next due</th><th>Scan started</th>'
             '<th>Worker PID</th></tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div></section>')
 
 
@@ -434,6 +446,13 @@ def _render_runs(
     stale = []
     failed = []
     issues = {}
+    reports = {row['transfer_identifier']: row for row in (scheduler or {}).get('routes', [])}
+
+    def local_report(item):
+        if (scheduler and scheduler.get('runtime_id') == item['runtime_id']
+                and (local_system is None or item['system'] == local_system)):
+            return reports.get(item.get('flow_group') or item['transfer_identifier'])
+
     rows = []
     for run in visible_runs:
         run_id = run["run_id"]
@@ -467,6 +486,10 @@ def _render_runs(
             if item["ended_at_utc"] is None:
                 run_name = run["run_name"] or run["directory"] or run_id
                 if item["observation"] == "stale":
+                    report = local_report(item)
+                    if report and report.get('incident', {}).get('reason') == 'No worker response':
+                        # Keep the attempt in history without duplicating its silence alert.
+                        continue
                     issue = item['attempt_id']
                     issues[issue] = f"{run_name} · stale {item['phase']}"
                     if issue not in operator['acknowledged']:
@@ -492,6 +515,9 @@ def _render_runs(
         if "failed" in run["state"] and run.get('issue_id') not in operator['acknowledged']:
             if admin and run.get('issue_id'):
                 directory_value += f' <button type="button" data-issue="{escape(run["issue_id"])}">Acknowledge</button>'
+            report = local_report(run)
+            if report:
+                failure = ' · '.join(filter(None, (failure, route_history(report, now))))
             failed.append((directory_value, escape(run["transfer_identifier"]),
                            escape(_progress_text(run)), escape(failure)))
         current = next((a for a in reversed(activity) if a["runtime_id"] == run["runtime_id"]
@@ -501,7 +527,7 @@ def _render_runs(
             "<tr>"
             "<td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td>"
             "<td>{4}</td><td>{5}</td><td>{6}</td><td>{7}</td>"
-            "<td>{8}</td><td>{9}</td><td>{10}</td><td>{11}</td><td>{12}</td><td>{13}</td><td>{14}</td>"
+            "<td>{8}</td><td>{9}</td><td>{10}</td><td>{11}</td><td>{12}</td><td>{13}</td><td>{14}</td><td>{15}</td>"
             "</tr>".format(
                 directory_value,
                 escape(run["runtime_id"]),
@@ -523,17 +549,18 @@ def _render_runs(
                 ),
                 escape(' · '.join(filter(None, (failure, history_warning)))),
                 _payload_cell(payload) if payload else "—",
+                _copy_average(payload),
                 ' '.join(f'<button type="button" data-watch="tag:{escape(tag)}">{escape(tag)}</button>'
                          for tag in run['tags']) if admin else escape(', '.join(run['tags'])),
                 escape(run.get('destination_path') or '—'),
             )
         )
     if not rows:
-        rows.append('<tr><td colspan="15" class="muted">No matching runs.</td></tr>')
+        rows.append('<tr><td colspan="16" class="muted">No matching runs.</td></tr>')
     table = (
         "<table><thead><tr><th>Directory</th><th>Runtime ID</th><th>System</th>"
         "<th>Execution user</th><th>Route</th><th>Enabled</th><th>Progress / step</th>"
-        "<th>Last event</th><th>Completed at (UTC)</th><th>Run age</th><th>Attempts</th><th>Latest diagnostic</th><th>Last payload</th><th>Tags</th><th>Destination</th>"
+        "<th>Last event</th><th>Completed at (UTC)</th><th>Run age</th><th>Attempts</th><th>Latest diagnostic</th><th>Last payload</th><th>Avg. copy rate</th><th>Tags</th><th>Destination</th>"
         "</tr></thead><tbody>{0}</tbody></table>"
     ).format("".join(rows))
     if show_without_directory:
@@ -579,6 +606,24 @@ def _render_runs(
                '<div class="metric" title="Runs with at least one current attempt">'
                f'<span>Active transfers</span><strong>{active_count}</strong></div></section>')
     attention = ''.join(_run_card(name, item, now) for name, item in stale)
+    incidents = []
+    for row in (scheduler or {}).get('routes', []):
+        incident = row.get('incident')
+        if not incident or operator['runtime'] or operator['routes'].get(row['transfer_identifier']):
+            continue
+        key = incident['id']
+        name = row['transfer_identifier']
+        issues[key] = f"{name} · {incident['reason']}"
+        if key in operator['acknowledged']:
+            continue
+        since = datetime.fromisoformat(incident['since_utc'].replace('Z', '+00:00'))
+        hours, minutes = divmod(int((now - since).total_seconds() // 60), 60)
+        acknowledge = f' <button type="button" data-issue="{escape(key)}">Acknowledge</button>' if admin else ''
+        incidents.append(f'<li>{escape(name)} · <strong class="progress-failed">{escape(incident["reason"])} '
+                         f'for {hours}h {minutes}m</strong> · since {since:%Y-%m-%d %H:%M} UTC{acknowledge}'
+                         f'<br><small>{escape(route_history(row, now))}</small></li>')
+    if incidents:
+        attention = '<ul class="alerts">' + ''.join(incidents) + '</ul>' + attention
     if failed:
         attention += '<ul class="alerts">' + ''.join(
             f'<li>{name} · {route} <strong class="progress-failed">{state}</strong><small>{diagnostic}</small></li>'
@@ -784,7 +829,11 @@ class MonitoringApplication:
         issues.update(attempt['attempt_id'] for run in runs for attempt in run['activity']
                       if attempt['observation'] == 'stale' and attempt['ended_at_utc'] is None)
         try:
-            result = apply_action(self.operator, self._local_routes(definitions), issues, json.loads(raw))
+            payload = json.loads(raw)
+            if isinstance(payload, dict) and payload.get('scope') == 'acknowledged':
+                scheduler = self._scheduler('', _queried_at_utc())
+                issues.update(row['incident']['id'] for row in (scheduler or {}).get('routes', []) if 'incident' in row)
+            result = apply_action(self.operator, self._local_routes(definitions), issues, payload)
         except (ValueError, FileNotFoundError) as exc:
             return _json_response({'error': str(exc)}, status=400)
         except OSError:
@@ -809,6 +858,9 @@ class MonitoringApplication:
             and (not search or search in row['transfer_identifier'].casefold()
                  or search in status['runtime_id'].casefold())
         ]
+        if status['routes']:
+            activity = query_route_activity(self.database_url, status['runtime_id'], self.execution_system)
+            annotate_routes(status, activity, now)
         return status
 
     def respond(self, path, query_string="", authorization='', *, local_transport=True):

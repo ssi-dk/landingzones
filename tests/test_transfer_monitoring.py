@@ -1948,3 +1948,76 @@ def test_route_map_uses_shared_nodes_and_links_filtered_journeys_to_routes(tmp_p
     snapshot.write_text(json.dumps(report))
     stale_scans = app.respond('/')[2].split('<section id="scanning">', 1)[1].split('</section>', 1)[0]
     assert 'No current scans or scan failures reported.' in stale_scans
+
+
+def test_one_route_incident_until_recovery_and_fresh_acknowledgement(tmp_path, monkeypatch):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+
+    def ago(seconds):
+        return (now - timedelta(seconds=seconds)).isoformat().replace('+00:00', 'Z')
+
+    monkeypatch.setattr('landingzones.monitoring_service._queried_at_utc', lambda: ago(0))
+    url = f'sqlite:///{tmp_path / "report.sqlite"}'
+    token = tmp_path / 'token'
+    token.write_text('a' * 32)
+    token.chmod(0o600)
+    app = MonitoringApplication(url, tmp_path, ['local'], token, 'host')
+    auth = 'Bearer ' + 'a' * 32
+    definition = TransferDefinition(identifier='Return', flow_group='return', runtime_id='local',
+                                    system='host', user='user', source='/src', destination='/dest')
+    sync_transfer_definitions(url, [definition])
+    events = [create_transfer_event('Return', system, 'local', 'user', 'completed', 'cleanup',
+                                    flow_group='return', run_id=str(uuid.uuid4()), attempt_id=str(uuid.uuid4()), run_name='previous',
+                                    event_time_utc=ago(age)) for system, age in [('host', 200000), ('other', 5)]]
+    spool = tmp_path / 'events.tsv'
+    spool.write_text(EVENT_HEADER + '\n' + '\n'.join(map(event_to_tsv_row, events)) + '\n')
+    ingest_event_spool(url, spool)
+    folder = tmp_path / 'scheduler'
+    folder.mkdir()
+    route = dict(transfer_identifier='return', state='failed', last_scanned_at_utc=ago(70),
+                 last_success_at_utc=ago(5400), failed_since_utc=ago(3600), worker_pid=None,
+                 next_due_at_utc=ago(-60), started_at_utc=None)
+    snapshot = dict(schema_version=1, runtime_id='local', observed_at_utc=ago(0), enabled=True,
+                    dispatcher_pid=7, max_concurrent_transfers=2, discovery_interval_seconds=600, routes=[route])
+
+    def refresh(**changes):
+        route.update(changes)
+        (folder / 'status.json').write_text(json.dumps(snapshot))
+        return json.loads(app.respond('/api/scheduler')[2])['scheduler']['routes'][0]
+
+    def attention():
+        return app.respond('/')[2].split('<section id="attention">')[1].split('</section>')[0]
+
+    assert 'incident' not in refresh()
+    assert 'incident' not in refresh(failed_since_utc=ago(3599))
+    first = refresh(failed_since_utc=ago(3601))
+    assert first['last_transfer_at_utc'] == ago(200000)
+    assert attention().count('Route check failed for') == 1
+    assert 'Last completed transfer' in attention() and 'Last successful check' in attention()
+    assert 'Last successful check' in app.respond('/')[2].split('<section id="scanning">')[1].split('</section>')[0]
+    key = first['incident']['id']
+    assert refresh(last_scanned_at_utc=ago(5), state='running', started_at_utc=ago(3))['incident']['id'] == key
+    action = json.dumps(dict(scope='acknowledged', action='acknowledge', target=key))
+    assert app.operate('', action)[0] == 401
+    assert app.operate(auth, action)[0] == 200
+    assert 'Route check failed for' not in attention()
+    assert 'incident' not in refresh(state='scheduled', failed_since_utc=None, started_at_utc=None)
+    assert refresh(state='failed', failed_since_utc=ago(3602))['incident']['id'] != key
+    assert 'Route check failed for' in attention()
+    assert 'incident' not in refresh(state='held')
+    snapshot['observed_at_utc'] = ago(600)
+    assert 'incident' not in refresh(state='failed')
+
+
+def test_long_worker_requires_silence_and_a_live_scheduler():
+    from landingzones.scheduler_status import annotate_routes
+    now = datetime.now(timezone.utc)
+    started = (now - timedelta(hours=5)).isoformat()
+    recent = (now - timedelta(minutes=1)).isoformat()
+    rows = [dict(transfer_identifier=name, state='running', started_at_utc=started, failed_since_utc=None)
+            for name in ('silent', 'busy', 'slow')]
+    status = dict(runtime_id='test', observation='recent', enabled=True, routes=rows)
+    annotate_routes(status, {'busy': (None, recent), 'slow': (None, started)}, now)
+    assert rows[0]['incident']['reason'] == 'No worker response'
+    assert 'incident' not in rows[1]
+    assert rows[2]['incident']['id'] != rows[0]['incident']['id']

@@ -1378,3 +1378,39 @@ def test_destination_race_does_not_overwrite_other_publisher(setup, monkeypatch)
     assert step(state)['status'] == 'parked'
     assert list((root / 'a/run-123').iterdir()) == []
     assert payload.exists()
+
+
+def test_verified_copy_average_survives_completion_and_ingestion(setup, monkeypatch):
+    from landingzones.execution import progress
+    root, payload, rows, write, config, request = setup
+    (payload / 'data.txt').write_bytes(b'x' * 2000000)
+    # Advance only the copy clock. Pre/post source inspection must not affect the average.
+    clock = [0.]
+    original_copy = LocalAdapter.copy
+    original_inspect = source_module.Source.inspect
+
+    def copy(*args):
+        clock[0] += 4
+        return original_copy(*args)
+
+    def inspect(*args):
+        clock[0] += 10
+        return original_inspect(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(LocalAdapter, 'copy', copy)
+        patch.setattr(source_module.Source, 'inspect', inspect)
+        patch.setattr(progress, 'time', type('Clock', (), {'monotonic': lambda: clock[0]}))
+        result = Executor(config).submit(request)
+    assert result['status'] == 'completed'
+    database = f'sqlite:///{root / "monitoring.sqlite"}'
+    ingest_event_spool(database, root / 'events.tsv')
+    app = MonitoringApplication(database)
+    detail = query_run_detail(database, result['run_id'])
+    attempt, = [item for item in detail['attempts'] if item['phase'] == 'transfer']
+    assert attempt['progress']['copy_seconds'] == 4
+    assert attempt['progress']['average_bytes_per_second'] == 500000
+    assert attempt['progress']['rate_bytes_per_second'] is None
+    for path in ('/', '/runs/' + result['run_id']):
+        html = app.respond(path)[2]
+        assert '500 kB/s' in html and '4.00 s copying' in html

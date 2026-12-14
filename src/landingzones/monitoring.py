@@ -434,6 +434,14 @@ def _progress_values(value):
         number = value.get(key)
         counts[key] = (number if type(number) in (float, int) and 0 <= number <= 2**63 - 1
                        and math.isfinite(number) else None)
+    # Only the verified sample carries an elapsed copy time. Historical
+    # throughput stays separate from the live sliding rate and ETA.
+    seconds = value.get("copy_seconds")
+    if (type(seconds) in (float, int) and 0 < seconds <= 2**63 - 1
+            and counts["bytes_total"] and counts["bytes_done"] == counts["bytes_total"]):
+        average = counts["bytes_total"] / seconds
+        if math.isfinite(average):
+            counts.update(copy_seconds=seconds, average_bytes_per_second=average)
     return counts
 
 
@@ -899,6 +907,20 @@ def _summary_matches(
     if tags and not set(normalize_tags(tags)).intersection(summary["tags"]):
         return False
     return True
+
+
+def query_route_activity(database_url, runtime_id, system):
+    """Last completed transfer and worker activity, independent of dashboard filters."""
+    table = transfer_events.c
+    connection = func.coalesce(func.nullif(table.flow_group, ''), table.transfer_identifier)
+    stamp = func.rtrim(table.event_time_utc, 'Z')
+    statement = select(connection, func.max(case((table.status == 'completed', stamp))),
+                       func.max(stamp)).where(table.runtime_id == runtime_id, table.run_id.is_not(None))
+    if system is not None:
+        statement = statement.where(table.system == system)
+    with create_monitoring_schema(database_url).connect() as db:
+        return {name: (completed + 'Z' if completed else None, observed + 'Z')
+                for name, completed, observed in db.execute(statement.group_by(connection))}
 
 
 def query_route_definitions(database_url):

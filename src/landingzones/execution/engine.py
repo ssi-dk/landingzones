@@ -596,7 +596,8 @@ class Executor:
                 label = copy.deepcopy(state['label'])
                 if step.rsync_source_pull:
                     with transport.staging_directory(stage) as path:
-                        source.transport.pull_directory(payload, path, accepted, self.store.execution_lock)
+                        with progress.copying():
+                            source.transport.pull_directory(payload, path, accepted, self.store.execution_lock)
                 elif step.tar_payload == 'pack':
                     if not source.ready(payload):
                         raise ValueError(f'Producer completion marker {step.required_marker} is required')
@@ -611,7 +612,8 @@ class Executor:
                         if marker and not matches({marker: output[marker]}, {marker: accepted[marker]}, step.verification):
                             raise ValueError(SOURCE_CHANGED[1])
                         check_transfer_control()
-                        transport.push_directory(cache, stage, output, self.store.execution_lock)
+                        with progress.copying():
+                            transport.push_directory(cache, stage, output, self.store.execution_lock)
                     finally:
                         shutil.rmtree(cache)
                     label['tar_payload'] = {'manifest': accepted, 'marker': marker}
@@ -619,12 +621,15 @@ class Executor:
                     archive = label.pop('tar_payload')
                     output = archive['manifest']
                     with transport.staging_directory(stage) as path:
-                        payload_archive.unpack(source.root / payload, path, archive, accepted, check_transfer_control)
+                        with progress.copying():
+                            payload_archive.unpack(source.root / payload, path, archive, accepted, check_transfer_control)
                 elif step.rsync_destination_push:
-                    transport.push_directory(source.root / payload, stage, accepted, self.store.execution_lock)
+                    with progress.copying():
+                        transport.push_directory(source.root / payload, stage, accepted, self.store.execution_lock)
                 else:
-                    local = source.materialize(payload, cache, accepted)
-                    transport.copy(local, stage, accepted)
+                    with progress.copying():
+                        local = source.materialize(payload, cache, accepted)
+                        transport.copy(local, stage, accepted)
                 if source.inspect(payload) != accepted:
                     raise ValueError(SOURCE_CHANGED[1])
                 if not matches(transport.inspect(stage), output, step.verification):
